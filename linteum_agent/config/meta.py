@@ -5,10 +5,11 @@ This module turns the dataclasses in :mod:`linteum_agent.config.schema` into a
 transport-friendly description so future CLI/TUI/Web settings pages can
 render forms without hard-coding field lists:
 
-    {"version": 1, "sections": [
-        {"key": "agent.llm", "title": "模型", "fields": [
-            {"key": "agent.llm.model", "type": "str", "default": "gpt-4o-mini",
-             "title": "模型 ID", "apply_scope": "new_session", ...}
+    {"version": 2, "sections": [
+        {"key": "agent.profiles", "title": "模型 Profiles", "fields": [
+            {"key": "agent.profiles", "type": "map", "default": {...},
+             "item_fields": [{"key": "model", "type": "str", ...}],
+             "apply_scope": "new_session", ...}
         ]}
     ]}
 
@@ -26,6 +27,8 @@ from typing import Any, Mapping
 from ..runtime.llm.config import LLMConfig, PROVIDER_DEFAULTS
 from .schema import (
     CONFIG_VERSION,
+    DEFAULT_MODEL,
+    DEFAULT_PROVIDER,
     AppConfig,
     ConfigError,
     _coerce,
@@ -34,7 +37,6 @@ from .schema import (
 
 #: Display title for each section (dotted prefix).
 SECTION_TITLES: dict[str, str] = {
-    "agent.llm": "模型",
     "agent.profiles": "模型 Profiles",
     "agent.context": "上下文",
     "agent.tools": "工具与审批",
@@ -62,7 +64,6 @@ SECTION_TITLES: dict[str, str] = {
 
 #: Preferred section order for UIs; unknown sections are appended alphabetically.
 SECTION_ORDER: tuple[str, ...] = (
-    "agent.llm",
     "agent.profiles",
     "agent.context",
     "agent.tools",
@@ -91,7 +92,6 @@ SECTION_ORDER: tuple[str, ...] = (
 #: Localized section titles.  ``title`` above stays the canonical Chinese
 #: value; clients fall back to it when a locale is absent.
 SECTION_TITLES_I18N: dict[str, dict[str, str]] = {
-    "agent.llm": {"en": "Model"},
     "agent.profiles": {"en": "Model Profiles"},
     "agent.context": {"en": "Context"},
     "agent.tools": {"en": "Tools & Approval"},
@@ -128,92 +128,97 @@ FIELD_I18N: dict[str, dict[str, dict[str, str]]] = {
     },
 }
 
-#: Per-field overrides.  Anything omitted is inferred from the dataclass.
-FIELD_META: dict[str, dict[str, Any]] = {
-    # -- agent.llm ------------------------------------------------------
-    "agent.llm.provider": {
+#: Per-field metadata for one ``LLMConfig``, keyed by the bare field name.
+#: Dynamic ``agent.profiles.<name>.<field>`` specs and the ``item_fields``
+#: template on the ``agent.profiles`` / ``agent.fallbacks`` leaves both use it.
+LLM_FIELD_META: dict[str, dict[str, Any]] = {
+    "provider": {
         "title": "Provider",
         "type": "enum",
         "enum": tuple(sorted(PROVIDER_DEFAULTS)),
         "allow_custom": True,
         "description": "模型厂商；未知厂商需要同时设置 base_url。",
     },
-    "agent.llm.model": {
+    "model": {
         "title": "模型 ID",
         "description": "厂商使用的模型名，例如 deepseek-chat 或 gpt-4o-mini。",
     },
-    "agent.llm.openai_mode": {
+    "openai_mode": {
         "title": "OpenAI 模式",
         "type": "enum",
         "enum": ("responses", "chat_completions"),
         "nullable": True,
         "description": "仅 OpenAI 系 provider 使用；null 表示沿用厂商默认。",
     },
-    "agent.llm.api_key": {
+    "api_key": {
         "title": "API Key",
         "secret": True,
         "description": "可写字面值（文件权限 0600）或 ${ENV_VAR}。",
     },
-    "agent.llm.base_url": {
+    "base_url": {
         "title": "Base URL",
         "nullable": True,
         "description": "自定义/兼容端点；null 表示使用厂商默认地址。",
     },
-    "agent.llm.timeout": {
+    "timeout": {
         "title": "请求超时（秒）",
         "type": "float",
         "minimum": 1,
     },
-    "agent.llm.temperature": {
+    "temperature": {
         "title": "Temperature",
         "type": "float",
         "minimum": 0,
         "maximum": 2,
         "nullable": True,
     },
-    "agent.llm.max_tokens": {
+    "max_tokens": {
         "title": "最大输出 tokens",
         "type": "int",
         "minimum": 1,
     },
-    "agent.llm.top_p": {
+    "top_p": {
         "title": "Top P",
         "type": "float",
         "minimum": 0,
         "maximum": 1,
         "nullable": True,
     },
-    "agent.llm.reasoning_effort": {
+    "reasoning_effort": {
         "title": "Reasoning effort",
         "nullable": True,
         "advanced": True,
     },
-    "agent.llm.thinking": {
+    "thinking": {
         "title": "Thinking",
         "type": "bool",
         "nullable": True,
         "advanced": True,
     },
+}
+
+#: Per-field overrides.  Anything omitted is inferred from the dataclass.
+FIELD_META: dict[str, dict[str, Any]] = {
     # -- agent profiles -------------------------------------------------
     "agent.default_profile": {
         "title": "默认 Profile",
         "section": "agent.profiles",
-        "description": "未显式指定 profile 的会话使用它；'default' 表示 agent.llm。",
+        "description": "未显式指定 profile 的会话使用它；必须是 agent.profiles 的键。",
     },
     "agent.profiles": {
         "title": "Profiles",
         "type": "map",
         "item_type": "object",
-        "item_section": "agent.llm",
+        "item_section": "agent.profiles",
         "section": "agent.profiles",
         "advanced": True,
-        "description": "命名模型配置；会话创建时通过 session.create {profile} 选择。",
+        "description": "唯一的 LLM 配置来源；会话通过 session.create {profile} 选择。",
     },
     "agent.fallbacks": {
         "title": "Fallback 链",
         "type": "list",
         "item_type": "object",
-        "item_section": "agent.llm",
+        "item_section": "agent.profiles",
         "section": "agent.profiles",
         "advanced": True,
         "description": "选中 profile 失败后按顺序尝试的 provider/model 候选。",
@@ -767,6 +772,9 @@ class FieldSpec:
     section: str = ""
     item_type: str = ""
     item_section: str = ""
+    #: Field template for map/list-of-object leaves (``agent.profiles``).
+    #: Keys are bare field names (``provider``, ``model``, ...).
+    item_fields: tuple[dict, ...] = ()
     title_i18n: Mapping[str, str] = field(default_factory=dict)
     description_i18n: Mapping[str, str] = field(default_factory=dict)
 
@@ -790,6 +798,7 @@ class FieldSpec:
             "section": self.section,
             "item_type": self.item_type,
             "item_section": self.item_section,
+            "item_fields": [dict(item) for item in self.item_fields],
         }
 
 
@@ -840,8 +849,73 @@ def _walk(prefix: str, value: Any, out: list[tuple[str, Any]]) -> None:
             out.append((key, child))
 
 
+_LLM_ITEM_FIELDS: tuple[FieldSpec, ...] | None = None
+
+
+def _llm_item_fields() -> tuple[FieldSpec, ...]:
+    """The ``LLMConfig`` field template embedded in profile/fallback specs."""
+    global _LLM_ITEM_FIELDS
+    if _LLM_ITEM_FIELDS is None:
+        sample = LLMConfig(provider=DEFAULT_PROVIDER, model=DEFAULT_MODEL)
+        built: list[FieldSpec] = []
+        for f in fields(LLMConfig):
+            base = LLM_FIELD_META.get(f.name, {})
+            default = getattr(sample, f.name, None)
+            built.append(FieldSpec(
+                key=f.name,
+                type=base.get("type") or _infer_type(default),
+                default=default,
+                title=base.get("title") or _humanize(f.name),
+                description=base.get("description", ""),
+                enum=tuple(base.get("enum", ())),
+                minimum=base.get("minimum"),
+                maximum=base.get("maximum"),
+                secret=bool(base.get("secret", False)),
+                advanced=bool(base.get("advanced", False)),
+                apply_scope="new_session",
+                nullable=bool(base.get("nullable", default is None)),
+                allow_custom=bool(base.get("allow_custom", False)),
+                section="agent.profiles",
+            ))
+        _LLM_ITEM_FIELDS = tuple(built)
+    return _LLM_ITEM_FIELDS
+
+
+_SECRET_FIELD_NAMES = frozenset({"api_key", "password", "secret", "token"})
+
+
+def _jsonable(value: Any) -> Any:
+    """Convert dataclasses/tuples to plain JSON values for schema defaults.
+
+    Secret leaves inside composite values (``agent.profiles``) are masked: the
+    schema response is not a reveal path.
+    """
+    if is_dataclass(value) and not isinstance(value, type):
+        out = {}
+        for f in fields(value):
+            item = getattr(value, f.name)
+            if f.name in _SECRET_FIELD_NAMES and item not in (None, ""):
+                out[f.name] = "***"
+            else:
+                out[f.name] = _jsonable(item)
+        return out
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            name = str(key)
+            if name in _SECRET_FIELD_NAMES and item not in (None, ""):
+                out[name] = "***"
+            else:
+                out[name] = _jsonable(item)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return value
+
+
 def _make_spec(key: str, default: Any) -> FieldSpec:
     meta = FIELD_META.get(key, {})
+    default = _jsonable(default)
     section = meta.get("section") or (key.rsplit(".", 1)[0] if "." in key else "")
     nullable = bool(meta.get("nullable", default is None))
     field_type = meta.get("type") or _infer_type(default)
@@ -880,6 +954,10 @@ def _make_spec(key: str, default: Any) -> FieldSpec:
         section=section,
         item_type=item_type,
         item_section=meta.get("item_section", ""),
+        item_fields=(
+            tuple(spec.to_dict() for spec in _llm_item_fields())
+            if key in ("agent.profiles", "agent.fallbacks") else ()
+        ),
         title_i18n=title_i18n,
         description_i18n=description_i18n,
     )
@@ -930,7 +1008,10 @@ def _dynamic_spec(key: str, config: AppConfig) -> FieldSpec | None:
                     title=f"Profile {parts[0]}",
                     description="A named LLM profile.",
                     apply_scope="new_session", section="agent.profiles",
-                    item_type="object", item_section="agent.llm",
+                    item_type="object", item_section="agent.profiles",
+                    item_fields=tuple(
+                        spec.to_dict() for spec in _llm_item_fields()
+                    ),
                 )
             if prefix == "agent.fallbacks." and parts[0].isdigit():
                 return FieldSpec(
@@ -938,13 +1019,16 @@ def _dynamic_spec(key: str, config: AppConfig) -> FieldSpec | None:
                     title=f"Fallback {parts[0]}",
                     description="An LLM fallback candidate.",
                     apply_scope="new_session", section="agent.profiles",
-                    item_type="object", item_section="agent.llm",
+                    item_type="object", item_section="agent.profiles",
+                    item_fields=tuple(
+                        spec.to_dict() for spec in _llm_item_fields()
+                    ),
                 )
             return None
         name = ".".join(parts[1:])
         if name not in {f.name for f in fields(LLMConfig)}:
             return None
-        base = FIELD_META.get(f"agent.llm.{name}", {})
+        base = LLM_FIELD_META.get(name, {})
         sample = LLMConfig(provider="openai", model="gpt-4o-mini")
         default = getattr(sample, name, None)
         return FieldSpec(

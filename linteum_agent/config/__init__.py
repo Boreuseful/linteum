@@ -16,7 +16,7 @@ Quick start::
     service = ConfigService()                  # ~/.linteum/config.yaml
     service.ensure()                           # write defaults on first use
     effective = service.effective()            # defaults < file < env < overrides
-    service.set("agent.llm.model", "deepseek-chat")
+    service.set("agent.profiles.default.model", "deepseek-chat")
 
     options = SessionOptions(workspace="/path/to/project", session_id="s-01")
 

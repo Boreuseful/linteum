@@ -32,6 +32,7 @@ from .meta import (
     field_specs,
     get_spec,
 )
+from .migrations import migrate_config
 from .schema import (
     AppConfig,
     ConfigError,
@@ -45,7 +46,7 @@ from .schema import (
 from .store import ConfigStore
 
 #: Environment variable prefix for structured overrides:
-#: ``agent.llm.model`` -> ``LINTEUM_AGENT__LLM__MODEL``.
+#: ``agent.default_profile`` -> ``LINTEUM_AGENT__DEFAULT_PROFILE``.
 ENV_PREFIX = "LINTEUM_"
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -293,6 +294,12 @@ def _deep_merge(base: Mapping[str, Any], override: Mapping[str, Any]) -> dict:
     return result
 
 
+def _agent_profiles_present(raw: Mapping[str, Any]) -> bool:
+    """True when the file explicitly defines the ``agent.profiles`` map."""
+    agent = raw.get("agent")
+    return isinstance(agent, Mapping) and "profiles" in agent
+
+
 def _mask(value: Any) -> str:
     text = "" if value is None else str(value)
     if len(text) <= 8:
@@ -463,7 +470,20 @@ class ConfigService:
 
         raw_file, file_revision = self.store.load_raw_with_revision()
         raw_flat: dict[str, Any] = {}
+        migrated = False
         if raw_file:
+            # v1 files must migrate before the default v2 profile is merged in;
+            # otherwise ``agent.llm`` and ``agent.profiles.default`` would
+            # both exist in the merged view.
+            raw_file, migrated = migrate_config(raw_file)
+            if _agent_profiles_present(raw_file):
+                # A file-level profile map replaces the default profile rather
+                # than merging into it: a v2 file that only defines ``fast``
+                # must not silently acquire an extra ``default``.
+                merged = copy.deepcopy(merged)
+                agent_defaults = merged.get("agent")
+                if isinstance(agent_defaults, dict):
+                    agent_defaults.pop("profiles", None)
             merged = _deep_merge(merged, raw_file)
             raw_flat = _flatten(raw_file)
             for key in raw_flat:
@@ -500,6 +520,20 @@ class ConfigService:
                         sources[parent] = "cli"
 
         issues: list[Issue] = []
+        if migrated:
+            issues.append(Issue(
+                key="version",
+                code="E_CONFIG_MIGRATED",
+                message=(
+                    "configuration file is version 1; it will be upgraded to "
+                    "version 2 on the next write"
+                ),
+                severity="warning",
+                hint=(
+                    "agent.llm was migrated to agent.profiles.default in "
+                    "memory"
+                ),
+            ))
         _interpolate(merged, environ=self.environ, specs=specs, issues=issues)
         # A partially-resolved secret must never reach a provider as a literal
         # "${...}" string.

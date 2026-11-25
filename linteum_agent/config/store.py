@@ -57,9 +57,10 @@ CONFIG_HEADER = """\
 # use a different directory.
 #
 # Multiple providers/models: agent.profiles + agent.default_profile, with an
-# optional agent.fallbacks chain for automatic failover.
+# optional agent.fallbacks chain for automatic failover.  agent.profiles is the
+# only LLM configuration surface; agent.default_profile points at one entry.
 #
-# agent.llm.api_key may be a literal value (the file is then chmod 0600) or a
+# A profile's api_key may be a literal value (the file is then chmod 0600) or a
 # ${ENV_VAR} reference. Without it, the provider's default key variable is used
 # (OPENAI_API_KEY / DEEPSEEK_API_KEY / ANTHROPIC_API_KEY / ...).
 #
