@@ -237,11 +237,13 @@ pub async fn run_loop<T: TerminalOps>(
     app.state.new_session.workspace_cursor = app.state.new_session.workspace.len();
     app.state.picker_workspace = workspace_text.clone();
     app.state.workspace_root = workspace_text;
+    // An empty profile means "follow agent.default_profile"; the gateway
+    // resolves it, so never send a literal fallback name.
     app.state.new_session.profile = config
         .profile
         .clone()
-        .or_else(|| config.python.default_profile.clone())
-        .unwrap_or_else(|| "default".to_owned());
+        .or(config.python.default_profile.clone())
+        .unwrap_or_default();
     app.state.new_session.mode = config.default_mode.clone().unwrap_or_default();
     for warning in &config.warnings {
         app.state.activity.push("config", warning.clone());

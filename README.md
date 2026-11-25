@@ -102,27 +102,27 @@ Commonly changed fields (omitted fields keep their defaults; run
 `linteum config init` for the complete template):
 
 ```yaml
-version: 1
+version: 2
 
 agent:
-  # The `default` profile, used when no profile is selected.
-  llm:
-    provider: openai              # openai | openai_compatible | anthropic | deepseek | moonshot | qwen | zhipu | siliconflow
-    model: gpt-4o-mini
-    openai_mode: responses        # responses | chat_completions; null = provider default
-    api_key: ${OPENAI_API_KEY}    # ${ENV_VAR} reference, or a literal key (file becomes 0600)
-    base_url: null                # required for openai_compatible and custom endpoints
-    timeout: 60.0
-    temperature: 0.7
-    max_tokens: 4096
-    top_p: null
-    reasoning_effort: null        # e.g. low | medium | high
-    thinking: null                # provider-specific toggle
-
+  # Point at one of the profiles below; sessions without an explicit choice
+  # follow this pointer.
   default_profile: default
 
-  # Named profiles, selected with `linteum chat -p <name>`.
+  # All LLM configuration lives here; `default` is an ordinary name.
   profiles:
+    default:
+      provider: openai            # openai | openai_compatible | anthropic | deepseek | moonshot | qwen | zhipu | siliconflow
+      model: gpt-4o-mini
+      openai_mode: responses      # responses | chat_completions; null = provider default
+      api_key: ${OPENAI_API_KEY}  # ${ENV_VAR} reference, or a literal key (file becomes 0600)
+      base_url: null              # required for openai_compatible and custom endpoints
+      timeout: 60.0
+      temperature: 0.7
+      max_tokens: 4096
+      top_p: null
+      reasoning_effort: null      # e.g. low | medium | high
+      thinking: null              # provider-specific toggle
     fast:
       provider: deepseek
       model: deepseek-chat
@@ -392,9 +392,9 @@ Useful config commands:
 ```bash
 linteum config path
 linteum config list --show-origin --section agent
-linteum config get agent.llm.model
-linteum config set agent.llm.model gpt-4o-mini
-linteum config set agent.llm.api_key '${OPENAI_API_KEY}'
+linteum config get agent.profiles.default.model
+linteum config set agent.profiles.default.model gpt-4o-mini
+linteum config set agent.profiles.default.api_key '${OPENAI_API_KEY}'
 linteum config set agent.profiles '{"fast":{"provider":"deepseek","model":"deepseek-chat"}}'
 linteum config edit               # open $VISUAL/$EDITOR and validate on save
 linteum config validate --effective

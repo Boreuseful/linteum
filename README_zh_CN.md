@@ -96,27 +96,26 @@ linteum serve --ws                         # ws://127.0.0.1:8765
 `linteum config init`）：
 
 ```yaml
-version: 1
+version: 2
 
 agent:
-  # `default` profile，未选择 profile 时使用。
-  llm:
-    provider: openai              # openai | openai_compatible | anthropic | deepseek | moonshot | qwen | zhipu | siliconflow
-    model: gpt-4o-mini
-    openai_mode: responses        # responses | chat_completions；null = provider 默认
-    api_key: ${OPENAI_API_KEY}    # ${ENV_VAR} 引用，或字面量 key（文件会被设为 0600）
-    base_url: null                # openai_compatible 和自定义端点必须填写
-    timeout: 60.0
-    temperature: 0.7
-    max_tokens: 4096
-    top_p: null
-    reasoning_effort: null        # 例如 low | medium | high
-    thinking: null                # provider 专用开关
-
+  # 指向下面某个 profile；未显式选择 profile 的会话跟随它。
   default_profile: default
 
-  # 命名 profile，用 `linteum chat -p <name>` 选择。
+  # 所有 LLM 配置都在这里；`default` 只是普通名字。
   profiles:
+    default:
+      provider: openai            # openai | openai_compatible | anthropic | deepseek | moonshot | qwen | zhipu | siliconflow
+      model: gpt-4o-mini
+      openai_mode: responses      # responses | chat_completions；null = provider 默认
+      api_key: ${OPENAI_API_KEY}  # ${ENV_VAR} 引用，或字面量 key（文件会被设为 0600）
+      base_url: null              # openai_compatible 和自定义端点必须填写
+      timeout: 60.0
+      temperature: 0.7
+      max_tokens: 4096
+      top_p: null
+      reasoning_effort: null      # 例如 low | medium | high
+      thinking: null              # provider 专用开关
     fast:
       provider: deepseek
       model: deepseek-chat
@@ -364,9 +363,9 @@ provider 必须提供 `base_url`。共享同一 provider 的 profile 必须在
 ```bash
 linteum config path
 linteum config list --show-origin --section agent
-linteum config get agent.llm.model
-linteum config set agent.llm.model gpt-4o-mini
-linteum config set agent.llm.api_key '${OPENAI_API_KEY}'
+linteum config get agent.profiles.default.model
+linteum config set agent.profiles.default.model gpt-4o-mini
+linteum config set agent.profiles.default.api_key '${OPENAI_API_KEY}'
 linteum config set agent.profiles '{"fast":{"provider":"deepseek","model":"deepseek-chat"}}'
 linteum config edit               # 用 $VISUAL/$EDITOR 编辑，保存时校验
 linteum config validate --effective
