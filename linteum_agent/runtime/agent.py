@@ -205,6 +205,7 @@ class Agent:
         background_tools: Optional[frozenset[str]] = None,
         promotable_tools: Optional[frozenset[str]] = None,
         steering: Optional[bool] = None,
+        model: Optional[str] = None,
         commit=None,
     ) -> None:
         """Replace the host-owned surface under the reducer lock (§10.2).
@@ -261,6 +262,10 @@ class Agent:
                 self._promotable_tools = frozenset(promotable_tools)
             if steering is not None:
                 self._steering = bool(steering)
+            if model is not None:
+                # The model alias is host-owned; switching it here keeps the
+                # swap under the same reducer lock as the rest of the surface.
+                self.model = model
 
     def close(self) -> None:
         """Release the bus subscriptions (alias of :meth:`unsubscribe`)."""

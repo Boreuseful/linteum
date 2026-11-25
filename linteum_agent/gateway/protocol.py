@@ -68,6 +68,9 @@ FEATURES: tuple = (
     # Phase 4: the gateway pushes an ephemeral ``config.changed`` control frame
     # after an in-process configuration write (web-config-phase4 §6.1).
     "config.push",
+    # Explicit session-level provider/model switching from the chat view
+    # (fix_config_llm §3.7).
+    "session.profile",
 )
 
 #: Commands a client may send (§5.2).  Anything else is ``E_UNKNOWN_COMMAND``.
@@ -92,6 +95,7 @@ KNOWN_COMMANDS: frozenset = frozenset(
         "session.task.stop",
         "mode.list",
         "session.mode.set",
+        "session.profile.set",
         "plugin.list",
         "plugin.enable",
         "plugin.disable",
@@ -636,6 +640,14 @@ def validate_command(cmd: "Command") -> None:
         mode = _string(args, "mode", required=True)
         if mode is None or not _MODE.match(mode):
             raise _bad("invalid mode name", mode=mode)
+        return
+
+    if cmd.name == "session.profile.set":
+        if command_session_id(cmd) is None:
+            raise _bad("session.profile.set requires session_id")
+        profile = _string(args, "profile", required=True)
+        if profile is None or not _PROFILE.match(profile):
+            raise _bad("invalid profile name", profile=profile)
         return
 
     if cmd.name == "artifact.read":

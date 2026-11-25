@@ -134,6 +134,8 @@ E_SESSION_NOT_FOUND = "E_SESSION_NOT_FOUND"
 E_SESSION_WORKSPACE = "E_SESSION_WORKSPACE"
 #: Error code used when the requested profile does not exist.
 E_PROFILE_NOT_FOUND = "E_CONFIG_PROFILE_NOT_FOUND"
+E_PROFILE_BUSY = "E_PROFILE_BUSY"
+E_PROFILE_UNAVAILABLE = "E_PROFILE_UNAVAILABLE"
 #: Error code used when another process owns the session lease.
 E_SESSION_LOCKED = "E_SESSION_LOCKED"
 
@@ -192,6 +194,18 @@ class SessionLocked(RuntimeError):
         super().__init__(f"session {session_id!r} is owned by another process")
         self.session_id = session_id
         self.owner = dict(owner or {})
+
+
+def session_profile_explicit(metadata: Mapping[str, Any]) -> bool:
+    """True when a session's persisted profile was chosen explicitly (§3.3).
+
+    v1 sessions have no ``profile_explicit`` flag; their old ``"default"``
+    meant "the implicit default" and must follow ``agent.default_profile``.
+    """
+    flag = metadata.get("profile_explicit")
+    if flag is not None:
+        return bool(flag)
+    return metadata.get("profile") not in (None, "default")
 
 
 def profile_digest(profile: str, llm) -> str:
@@ -429,7 +443,7 @@ class AgentHost:
     def _provider_configs(self, cfg: AppConfig) -> dict:
         """First LLMConfig per provider (one adapter per provider, §17.3)."""
         chosen: dict = {}
-        candidates = [cfg.agent.llm, *cfg.agent.profiles.values(), *cfg.agent.fallbacks]
+        candidates = [*cfg.agent.profiles.values(), *cfg.agent.fallbacks]
         for llm in candidates:
             chosen.setdefault(llm.provider, llm)
         return chosen
@@ -1344,7 +1358,8 @@ class AgentHost:
                     key="session_id", code="E_SESSION_SUBAGENT",
                 )
             if info is None:
-                chosen = profile or options.profile or cfg.agent.default_profile
+                explicit = profile or options.profile
+                chosen = explicit or cfg.agent.default_profile
                 try:
                     llm = cfg.agent.profile(chosen)
                 except ConfigError as exc:
@@ -1361,6 +1376,7 @@ class AgentHost:
                 metadata = {
                     **user_metadata,
                     "profile": chosen,
+                    "profile_explicit": bool(explicit),
                     "config_digest": digest,
                 }
                 info = await self.service.create_session(
@@ -1387,7 +1403,23 @@ class AgentHost:
                     f"ignoring workspace {str(options.workspace)!r}; "
                     f"session is bound to {persisted!r}"
                 )
-            chosen = profile or info.metadata.get("profile") or options.profile
+            # Implicit sessions follow the *current* agent.default_profile;
+            # explicit ones stay on the profile they chose.  Legacy sessions
+            # without the flag: old "default" was implicit, other names were
+            # explicit (§3.3).
+            explicit = profile or options.profile
+            persisted = info.metadata.get("profile")
+            persisted_explicit = info.metadata.get("profile_explicit")
+            if explicit:
+                chosen, explicit_flag = explicit, True
+            elif persisted_explicit is False:
+                chosen, explicit_flag = cfg.agent.default_profile, False
+            elif persisted and persisted_explicit is None and persisted == "default":
+                chosen, explicit_flag = cfg.agent.default_profile, False
+            elif persisted:
+                chosen, explicit_flag = persisted, True
+            else:
+                chosen, explicit_flag = cfg.agent.default_profile, False
             try:
                 llm = cfg.agent.profile(chosen)
             except ConfigError as exc:
@@ -1402,10 +1434,13 @@ class AgentHost:
                     "agent configuration changed since the session was created "
                     f"({stored_digest} -> {digest}); the provider/model pin is kept"
                 )
-            if info.metadata.get("profile") != chosen:
-                info = replace(
-                    info, metadata={**info.metadata, "profile": chosen}
-                )
+            if (info.metadata.get("profile") != chosen
+                    or persisted_explicit is not explicit_flag):
+                info = replace(info, metadata={
+                    **info.metadata,
+                    "profile": chosen,
+                    "profile_explicit": explicit_flag,
+                })
                 await self.storage.catalog.upsert_session(info)
             persisted_mode = info.metadata.get("mode")
             if (
@@ -1453,11 +1488,124 @@ class AgentHost:
         options = SessionOptions(
             session_id=session_id,
             workspace=info.workspace,
-            profile=info.metadata.get("profile") or profile or "default",
+            profile=None,
             title=info.title,
             metadata=info.metadata,
         )
         return await self.open_session(options, profile=profile)
+
+    async def switch_session_profile(
+        self, session_id: str, profile: str, *,
+        trace_id: Optional[str] = None,
+    ) -> SessionHandle:
+        """Explicitly switch one idle root session's provider/model (I25).
+
+        This is the one user-driven alternative to the config-level
+        ``agent.default_profile`` pointer: the new alias applies from the next
+        turn, the router pin moves via :meth:`LlmRouter.transplant`, and the
+        session is marked ``profile_explicit`` so resume keeps the choice.
+        """
+        handle = self._handles.get(session_id)
+        if handle is None:
+            handle = await self.ensure_session(session_id)
+        if handle.kind != "root":
+            raise ConfigError(
+                f"session {session_id!r} is a subagent session",
+                key="session_id", code="E_SESSION_SUBAGENT",
+            )
+
+        cfg = self._current_config()
+        self._ensure_llm_routing(cfg)
+        try:
+            llm = cfg.agent.profile(profile)
+        except ConfigError as exc:
+            raise ConfigError(
+                str(exc), key="profile", code=E_PROFILE_NOT_FOUND,
+                hint=exc.hint,
+            ) from exc
+        if not self.llm_registry.has(llm.provider):
+            raise ConfigError(
+                f"provider {llm.provider!r} for profile {profile!r} is not "
+                "available (missing API key or SDK)",
+                key="profile", code=E_PROFILE_UNAVAILABLE,
+                hint="configure the provider's API key, then retry",
+            )
+        digest = profile_digest(profile, llm)
+
+        # Reuse the mode lock: mode and profile switches rewrite the same
+        # host-owned surface and must not interleave.
+        lock = self._mode_locks.setdefault(session_id, asyncio.Lock())
+        async with lock:
+            handle = self._handles.get(session_id)
+            if handle is None:
+                raise SessionNotFound(session_id)
+            previous = handle.profile
+            previous_digest = handle.config_digest
+            if previous == profile and previous_digest == digest:
+                return handle
+            state = handle.agent.state
+            if (
+                state.phase != phases.IDLE
+                or state.pending
+                or state.pending_compaction is not None
+                or state.interrupt_pending
+                or self.approvals.pending_ids(session_id)
+            ):
+                raise ConfigError(
+                    f"session is busy (phase={state.phase!r}); wait for the "
+                    "round to finish or interrupt it",
+                    key="profile", code=E_PROFILE_BUSY,
+                    hint="retry after the current round completes",
+                )
+
+            info = await self.service.get_session(session_id)
+            if info is None:
+                raise SessionNotFound(session_id)
+            info = replace(info, metadata={
+                **info.metadata,
+                "profile": profile,
+                "profile_explicit": True,
+                "config_digest": digest,
+            })
+
+            async def commit() -> None:
+                await self.storage.catalog.upsert_session(info)
+
+            try:
+                await handle.agent.rebind(model=profile, commit=commit)
+            except AgentBusy as exc:
+                raise ConfigError(
+                    str(exc), key="profile", code=E_PROFILE_BUSY,
+                ) from exc
+
+            self.router.transplant(session_id, llm.provider, llm.model)
+            handle.profile = profile
+            handle.config_digest = digest
+            handle.agent.state.config_digest = digest
+
+            try:
+                await self.bus.publish(Event.create(
+                    "system.profile.changed",
+                    {
+                        "from": previous,
+                        "to": profile,
+                        "from_digest": previous_digest,
+                        "to_digest": digest,
+                        "provider": llm.provider,
+                        "model": llm.model,
+                    },
+                    session_id=session_id,
+                    trace_id=trace_id,
+                ))
+            except Exception as exc:  # noqa: BLE001 - observability only
+                self._log({
+                    "kind": "profile",
+                    "level": "warning",
+                    "msg": f"system.profile.changed publish failed: {exc}",
+                    "ts": time.time(),
+                    "session_id": session_id,
+                })
+            return handle
 
     async def _acquire_lease(self, session_id: str):
         """Take the cross-process writer lease (or raise :class:`SessionLocked`)."""
@@ -2397,7 +2545,10 @@ __all__ = [
     "SessionLocked",
     "SessionNotFound",
     "profile_digest",
+    "session_profile_explicit",
+    "E_PROFILE_BUSY",
     "E_PROFILE_NOT_FOUND",
+    "E_PROFILE_UNAVAILABLE",
     "E_SESSION_LOCKED",
     "E_SESSION_NOT_FOUND",
     "E_SESSION_WORKSPACE",

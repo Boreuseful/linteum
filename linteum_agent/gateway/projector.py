@@ -67,6 +67,9 @@ class ProjectorState:
         }
     )
     bound_model: Optional[str] = None
+    #: The session's selected profile alias (``system.profile.changed`` or the
+    #: seed from session metadata); never a provider-native field.
+    profile: Optional[str] = None
     context_digest: Optional[str] = None
     last_error: Optional[dict] = None
     tool_names: tuple = ()                 # ((call_id, name), ...)
@@ -207,6 +210,7 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
     streaming = dict(state.streaming) if state.streaming is not None else None
     usage = dict(state.usage)
     bound_model = state.bound_model
+    profile = state.profile
     context_digest = state.context_digest
     last_error = state.last_error
     mode = dict(state.mode) if state.mode is not None else None
@@ -970,6 +974,17 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
         }
         frames.append(ProjectedFrame("mode", dict(mode)))
 
+    elif etype == "system.profile.changed":
+        profile = payload.get("to")
+        frames.append(ProjectedFrame("session.profile.changed", {
+            "from": payload.get("from"),
+            "to": payload.get("to"),
+            "from_digest": payload.get("from_digest"),
+            "to_digest": payload.get("to_digest"),
+            "provider": payload.get("provider"),
+            "model": payload.get("model"),
+        }))
+
     elif etype in ("memory.write.applied", "memory.deleted", "system.session.erased"):
         kind = {
             "memory.write.applied": "memory.write.applied",
@@ -993,6 +1008,7 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
         streaming=streaming,
         usage=usage,
         bound_model=bound_model,
+        profile=profile,
         context_digest=context_digest,
         last_error=last_error,
         tool_names=tuple(tool_names.items()),
@@ -1035,6 +1051,7 @@ def snapshot_payload(state: ProjectorState) -> dict:
         "pending_approvals": [dict(info) for _, info in state.pending_approvals],
         "usage": dict(state.usage),
         "bound_model": state.bound_model,
+        "profile": state.profile,
         "mode": dict(state.mode) if state.mode is not None else None,
         "context_digest": state.context_digest,
         "last_error": dict(state.last_error) if state.last_error is not None else None,
