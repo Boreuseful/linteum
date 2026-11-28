@@ -305,11 +305,20 @@ class SessionGateway:
         return str(profile) if profile else None
 
     async def _seed_state_profile(self, state: ProjectorState) -> ProjectorState:
-        """Seed ``snapshot.profile`` when the WAL has no profile change event."""
-        if state.profile is not None:
+        """Seed ``snapshot.profile`` from the host-owned binding.
+
+        The handle/metadata profile is the persisted source of truth: the WAL
+        only records ``system.profile.changed`` events, so an explicit
+        ``open_session(..., profile=...)`` override on an existing id (which
+        rewrites the metadata without a new event) would otherwise be
+        shadowed by the older replayed value.
+        """
+        persisted = await self._seed_initial_profile()
+        if persisted is None:
             return state
-        seeded = await self._seed_initial_profile()
-        return replace(state, profile=seeded) if seeded is not None else state
+        if state.profile is None or state.profile != persisted:
+            return replace(state, profile=persisted)
+        return state
 
     async def close(self) -> None:
         if self._closed:
@@ -1159,6 +1168,7 @@ class SessionGateway:
         try:
             entries, state = await self._replay_entries(after_seq)
             state = await self._seed_state_mode(state)
+            state = await self._seed_state_profile(state)
             await connection.send_replay_frame(Frame.create(
                 "snapshot",
                 snapshot_payload(state),
@@ -1298,6 +1308,7 @@ class SessionGateway:
             included += 1
 
         state = await self._seed_state_mode(state)
+        state = await self._seed_state_profile(state)
         payload = {
             "after_seq": after_seq,
             "next_seq": next_seq,
