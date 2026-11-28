@@ -92,6 +92,35 @@ fn new_session_validates_workspace_and_title() {
 }
 
 #[test]
+fn new_session_omits_an_empty_profile() {
+    // An empty profile means "follow agent.default_profile"; the gateway
+    // resolves it, so the TUI must not pre-fill (or send) a name.
+    let mut s = state();
+    s.new_session.workspace = "/tmp".into();
+    let effects = reduce(&mut s, Input::Action(UiAction::SubmitNewSession));
+    let command = effects.iter().find_map(|effect| match effect {
+        Effect::SendCommand(command) if command.name == "session.create" => Some(command),
+        _ => None,
+    });
+    let command = command.expect("session.create");
+    assert!(!command.args.contains_key("profile"));
+}
+
+#[test]
+fn new_session_sends_an_explicit_profile() {
+    let mut s = state();
+    s.new_session.workspace = "/tmp".into();
+    s.new_session.profile = "fast".into();
+    let effects = reduce(&mut s, Input::Action(UiAction::SubmitNewSession));
+    let command = effects.iter().find_map(|effect| match effect {
+        Effect::SendCommand(command) if command.name == "session.create" => Some(command),
+        _ => None,
+    });
+    let command = command.expect("session.create");
+    assert_eq!(command.args["profile"], "fast");
+}
+
+#[test]
 fn artifact_chunk_appends_and_tracks_eof() {
     let mut artifact = ArtifactViewerState::default();
     artifact
