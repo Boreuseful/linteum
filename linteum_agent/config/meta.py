@@ -1052,6 +1052,15 @@ def _dynamic_spec(key: str, config: AppConfig) -> FieldSpec | None:
 
 def get_spec(key: str, config: AppConfig | None = None) -> FieldSpec:
     config = config if config is not None else default_config()
+    if key == "agent.llm" or key.startswith("agent.llm."):
+        # The v2 profiles layout removed agent.llm; point the CLI user at the
+        # replacement instead of reporting a plain unknown key (the gateway
+        # does the same).
+        raise ConfigError(
+            "agent.llm is no longer supported; use agent.profiles",
+            key=key, code="E_CONFIG_LEGACY",
+            hint="use agent.profiles.<name>.<field>",
+        )
     for spec in field_specs(config):
         if spec.key == key:
             return spec

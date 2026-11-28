@@ -474,7 +474,13 @@ class ConfigService:
         if raw_file:
             # v1 files must migrate before the default v2 profile is merged in;
             # otherwise ``agent.llm`` and ``agent.profiles.default`` would
-            # both exist in the merged view.
+            # both exist in the merged view.  Remember whether the pre-v1
+            # file carried an ``agent.llm`` block: the migration warning
+            # below must not claim a mapping that never happened.
+            legacy_agent = raw_file.get("agent") if isinstance(raw_file, Mapping) else None
+            had_agent_llm = (
+                isinstance(legacy_agent, Mapping) and "llm" in legacy_agent
+            )
             raw_file, migrated = migrate_config(raw_file)
             if _agent_profiles_present(raw_file):
                 # A file-level profile map replaces the default profile rather
@@ -531,7 +537,9 @@ class ConfigService:
                 severity="warning",
                 hint=(
                     "agent.llm was migrated to agent.profiles.default in "
-                    "memory"
+                    "memory" if had_agent_llm else
+                    "the file had no agent.llm block; its profiles are "
+                    "re-keyed under agent.profiles"
                 ),
             ))
         _interpolate(merged, environ=self.environ, specs=specs, issues=issues)
