@@ -7,7 +7,6 @@ import {
   profileCatalog,
   profileValues,
 } from "../../state/configuration";
-import { phaseIsBusy } from "../../state/session";
 import { controller } from "../../transport/controller";
 import { Dialog } from "../common/Dialog";
 import { PanelLoading } from "../common/EmptyState";
@@ -17,16 +16,22 @@ import { PanelLoading } from "../common/EmptyState";
  *
  * Profiles come from `agent.profiles`; the gateway pins the chosen alias for
  * this session only. Switching rewrites the host binding, so every entry is
- * disabled while a round or an approval is in flight, or while offline.
+ * disabled unless the session is exactly idle (no pending call, approval or
+ * paused phase) and the connection is ready.
  */
 export function ModelPicker({ onClose }: { onClose: () => void }) {
   const strings = useStrings();
   const state = useAppState();
   const { active, configuration, connection } = state;
   const { defaultProfile, names } = profileCatalog(configuration.fields);
+  // The host only accepts a switch from exactly `idle` (paused sessions are
+  // rejected too, and a pending call or approval means a round is in flight).
   const busy =
     active !== null &&
-    (phaseIsBusy(active.phase) || active.busy || active.approvals.length > 0);
+    (active.phase !== "idle" ||
+      active.pending.length > 0 ||
+      active.busy ||
+      active.approvals.length > 0);
   const offline = connection.status !== "ready";
   const disabled = active === null || busy || offline;
 

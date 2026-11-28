@@ -152,6 +152,51 @@ describe("ModelPicker", () => {
     expect(html).toContain(en.overlays.profileBusyHint);
   });
 
+  it("disables every profile while the session is paused", () => {
+    openSession("sess-paused", { profile: "alpha" });
+    store.dispatch({ type: "gateway/frame", frame: phaseFrame("sess-paused", "paused") });
+    const html = renderToStaticMarkup(<ModelPicker onClose={() => undefined} />);
+    expect(disabledCount(html)).toBe(2);
+    expect(html).toContain(en.overlays.profileBusyHint);
+  });
+
+  it("disables every profile while a tool call is pending", () => {
+    openSession("sess-pending", { profile: "alpha" });
+    store.dispatch({
+      type: "gateway/frame",
+      frame: {
+        kind: "snapshot",
+        wire: "snapshot",
+        seq: 4,
+        ordinal: 0,
+        replay: true,
+        ephemeral: false,
+        sessionId: "sess-pending",
+        snapshot: {
+          lastSeq: 4,
+          phase: "idle",
+          round: 0,
+          busy: false,
+          pending: ["call-1"],
+          streaming: null,
+          approvals: [],
+          usage: {},
+          boundModel: null,
+          profile: "alpha",
+          mode: null,
+          contextDigest: null,
+          lastError: null,
+          background: [],
+          backgroundRunning: 0,
+          backgroundTaskIds: [],
+        },
+      },
+    });
+    const html = renderToStaticMarkup(<ModelPicker onClose={() => undefined} />);
+    expect(disabledCount(html)).toBe(2);
+    expect(html).toContain(en.overlays.profileBusyHint);
+  });
+
   it("disables every profile while an approval is pending", () => {
     openSession("sess-approval", { profile: "alpha" });
     store.dispatch({ type: "gateway/frame", frame: approvalFrame("sess-approval") });
