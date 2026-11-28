@@ -358,6 +358,21 @@ API key 环境变量（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、
 provider 必须提供 `base_url`。共享同一 provider 的 profile 必须在
 `base_url`、`api_key` 和 `openai_mode` 上保持一致。
 
+### 升级到 config v2
+
+版本 2 让 `agent.profiles` 成为唯一的 LLM 配置入口：
+
+- 版本 1 的文件在**内存中**自动迁移——在某个配置命令（或 Web/TUI 设置页）
+  保存之前不会写盘。下一次写入会把文件升级为 `version: 2`，并保留一份与
+  上一版逐字节相同的备份 `config.yaml.bak.<timestamp>`。
+- v1 的 `agent.llm` 块映射为 `agent.profiles.default`，
+  `agent.default_profile` 继续指向它。没有 `agent.llm` 的 v1 文件也会得到
+  内置的 `default` profile，因此命名 profile 和 subagent 引用依然有效。
+- 仍包含 `agent.llm` 的版本 2 文件会被拒绝并报 `E_CONFIG_LEGACY`：请把该块
+  移到 `agent.profiles.<name>`，并让 `agent.default_profile` 指向它。
+- 回滚：旧版本代码无法读取版本 2 的文件。降级前请恢复最近的
+  `config.yaml.bak.<timestamp>`（未改动的版本 1 文件），然后重启。
+
 常用配置命令：
 
 ```bash

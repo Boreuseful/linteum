@@ -387,6 +387,25 @@ endpoint and API-key environment variable (`OPENAI_API_KEY`,
 `openai_compatible` and unknown providers require `base_url`. Profiles that
 share a provider must agree on `base_url`, `api_key`, and `openai_mode`.
 
+### Upgrading to config v2
+
+Version 2 makes `agent.profiles` the only LLM configuration surface:
+
+- Version-1 files migrate **in memory** on load — nothing is written until a
+  config command (or the web/TUI settings) saves. The next write upgrades the
+  file to `version: 2` and keeps a byte-identical backup of the previous file
+  as `config.yaml.bak.<timestamp>`.
+- The v1 `agent.llm` block maps to `agent.profiles.default`, with
+  `agent.default_profile` pointing at it. A v1 file without `agent.llm` still
+  gains the built-in `default` profile, so named profiles and subagent
+  references keep validating.
+- A version-2 file that still contains `agent.llm` is rejected with
+  `E_CONFIG_LEGACY`: move the block to `agent.profiles.<name>` and point
+  `agent.default_profile` at it.
+- Rollback: older code cannot read a version-2 file. Before downgrading,
+  restore the nearest `config.yaml.bak.<timestamp>` (the untouched
+  version-1 file) and restart.
+
 Useful config commands:
 
 ```bash
