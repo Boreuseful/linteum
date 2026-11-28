@@ -101,9 +101,12 @@ def migrate_config(raw: Mapping[str, Any]) -> tuple[dict, bool]:
     default_name = agent.get("default_profile", "default")
     if not isinstance(default_name, str) or not default_name:
         default_name = "default"
-    if llm is None and default_name == "default" and "default" not in profiles:
+    if llm is None and "default" not in profiles:
         # Preserve v1's in-memory default: an absent agent.llm still resolved
-        # to the built-in provider/model.
+        # to the built-in provider/model, and v1 always synthesized a
+        # ``default`` profile name, so subagent references (whose schema
+        # defaults point at ``default``) remain valid regardless of
+        # ``default_profile``.
         profiles["default"] = {
             "provider": DEFAULT_PROVIDER,
             "model": DEFAULT_MODEL,
