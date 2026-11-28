@@ -1429,17 +1429,35 @@ class AgentHost:
                 ) from exc
             digest = profile_digest(chosen, llm)
             stored_digest = info.metadata.get("config_digest")
-            if stored_digest and stored_digest != digest:
-                warnings.append(
-                    "agent configuration changed since the session was created "
-                    f"({stored_digest} -> {digest}); the provider/model pin is kept"
-                )
-            if (info.metadata.get("profile") != chosen
-                    or persisted_explicit is not explicit_flag):
+            profile_changed = (
+                info.metadata.get("profile") != chosen
+                or persisted_explicit is not explicit_flag
+            )
+            if stored_digest and stored_digest != digest and not profile_changed:
+                # Same pin, different contents.  Only then is a warning true:
+                # an implicit session following a moved default neither keeps
+                # a pin nor needs one reported as changed.
+                if explicit_flag:
+                    warnings.append(
+                        "agent configuration changed since the session was "
+                        f"created ({stored_digest} -> {digest}); the "
+                        "provider/model pin is kept"
+                    )
+                else:
+                    warnings.append(
+                        "agent configuration changed since the session was "
+                        f"created ({stored_digest} -> {digest}); the session "
+                        "follows the updated default"
+                    )
+            if profile_changed or stored_digest != digest:
+                # Metadata records what this activation actually resolved
+                # (the pin and the contents behind it), so the next resume
+                # starts from a consistent digest.
                 info = replace(info, metadata={
                     **info.metadata,
                     "profile": chosen,
                     "profile_explicit": explicit_flag,
+                    "config_digest": digest,
                 })
                 await self.storage.catalog.upsert_session(info)
             persisted_mode = info.metadata.get("mode")
@@ -1582,6 +1600,21 @@ class AgentHost:
             handle.profile = profile
             handle.config_digest = digest
             handle.agent.state.config_digest = digest
+            try:
+                # Persist the digest immediately: a resume restores the last
+                # checkpoint, and a stale one would warn "config_digest
+                # differs" forever even though the metadata is current.
+                self.storage.checkpointer.maybe_snapshot(
+                    handle.agent.state, force=True,
+                )
+            except Exception as exc:  # noqa: BLE001 - observability only
+                self._log({
+                    "kind": "profile",
+                    "level": "warning",
+                    "msg": f"profile switch checkpoint failed: {exc}",
+                    "ts": time.time(),
+                    "session_id": session_id,
+                })
 
             try:
                 await self.bus.publish(Event.create(
@@ -1836,8 +1869,30 @@ class AgentHost:
                     **kwargs,
                 )
                 if agent.state.config_digest and agent.state.config_digest != digest:
-                    warnings = (*warnings,
-                                "checkpoint config_digest differs from the current configuration")
+                    if metadata.get("config_digest") == digest:
+                        # The metadata is already at the current configuration
+                        # (a switch persisted it, or a checkpoint written
+                        # before that fix): adopt it instead of warning
+                        # forever, and persist so the next resume is clean.
+                        agent.state.config_digest = digest
+                        try:
+                            self.storage.checkpointer.maybe_snapshot(
+                                agent.state, force=True,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - observability only
+                            self._log({
+                                "kind": "session",
+                                "level": "warning",
+                                "msg": (
+                                    f"config digest adoption checkpoint "
+                                    f"failed: {exc}"
+                                ),
+                                "ts": time.time(),
+                                "session_id": info.session_id,
+                            })
+                    else:
+                        warnings = (*warnings,
+                                    "checkpoint config_digest differs from the current configuration")
                 elif not agent.state.config_digest:
                     agent.state.config_digest = digest
             else:
