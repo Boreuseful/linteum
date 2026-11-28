@@ -25,6 +25,8 @@ export function TopBar() {
   const { connection, ui, active } = state;
   const totalTokens =
     (active?.usage.input_tokens ?? 0) + (active?.usage.output_tokens ?? 0);
+  // Old gateways cannot switch profiles; keep their read-only model badge.
+  const profileSwitch = connection.features.includes("session.profile");
 
   return (
     <header className="topbar">
@@ -44,7 +46,24 @@ export function TopBar() {
       </div>
 
       <div className="topbar-meta">
-        {active?.boundModel ? <span className="badge">{active.boundModel}</span> : null}
+        {active ? (
+          profileSwitch ? (
+            <button
+              className="badge badge-accent"
+              onClick={() =>
+                store.dispatch({
+                  type: "ui/openOverlay",
+                  overlay: { kind: "model-picker" },
+                })
+              }
+              title={strings.commands.pickModel}
+            >
+              {active.profile ?? strings.overlays.modelSelectLabel}
+            </button>
+          ) : active.boundModel ? (
+            <span className="badge">{active.boundModel}</span>
+          ) : null
+        ) : null}
         {active?.mode ? (
           <button
             className="badge badge-accent"

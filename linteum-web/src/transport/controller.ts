@@ -535,6 +535,10 @@ export class GatewayController {
     store.dispatch({ type: "intent/modeSet", modeName });
   }
 
+  setProfile(profile: string): void {
+    store.dispatch({ type: "intent/profileSet", profile });
+  }
+
   createSession(workspace: string, title?: string, profile?: string): void {
     this.hydration.clear();
     store.dispatch({ type: "intent/createSession", workspace, title, profile });

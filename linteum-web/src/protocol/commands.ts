@@ -72,6 +72,16 @@ export interface ModeListResult {
   invalid?: unknown[];
 }
 
+/** Result of an explicit `session.profile.set` switch. */
+export interface SessionProfileSetResult {
+  session_id: string;
+  changed: boolean;
+  profile: string;
+  provider: string | null;
+  model: string | null;
+  config_digest: string | null;
+}
+
 export interface PluginErrorInfo {
   code: string;
   message: string;
@@ -242,6 +252,10 @@ export function approvalDecideArgs(
 
 export function modeSetArgs(modeName: string): Record<string, unknown> {
   return { mode: modeName };
+}
+
+export function profileSetArgs(profile: string): Record<string, unknown> {
+  return { profile };
 }
 
 export function taskStopArgs(taskId: string, reason?: string): Record<string, unknown> {

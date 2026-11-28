@@ -643,6 +643,51 @@
   color: var(--text-muted);
 }
 
+/* -- model picker -------------------------------------------------------- */
+
+.profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.profile-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  text-align: left;
+}
+
+.profile-item:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.profile-item.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.profile-item:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.profile-item-name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-weight: 600;
+}
+
+.profile-item-meta {
+  font-size: var(--text-sm);
+  color: var(--text-muted);
+}
+
 /* -- misc ---------------------------------------------------------------- */
 
 .row {

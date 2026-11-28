@@ -5,6 +5,7 @@ import { ChildContextDialog } from "../overlays/ChildContextDialog";
 import { CommandPalette } from "../overlays/CommandPalette";
 import { HelpOverlay } from "../overlays/HelpOverlay";
 import { ModePicker } from "../overlays/ModePicker";
+import { ModelPicker } from "../overlays/ModelPicker";
 import { NewSessionDialog } from "../overlays/NewSessionDialog";
 import { PluginDetailDialog } from "../overlays/PluginDetailDialog";
 import { SessionPicker } from "../overlays/SessionPicker";
@@ -34,6 +35,8 @@ export function OverlayHost() {
       return <HelpOverlay onClose={close} />;
     case "mode-picker":
       return <ModePicker onClose={close} />;
+    case "model-picker":
+      return <ModelPicker onClose={close} />;
     case "plugin-detail":
       return <PluginDetailDialog pluginId={overlay.pluginId} onClose={close} />;
     case "child-context":

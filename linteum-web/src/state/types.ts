@@ -71,6 +71,7 @@ export type OverlayState =
   | { kind: "command-palette" }
   | { kind: "help" }
   | { kind: "mode-picker" }
+  | { kind: "model-picker" }
   | { kind: "plugin-detail"; pluginId: string }
   | { kind: "child-context"; childId: string; title?: string }
   | { kind: "artifact"; ref: string; title?: string };
@@ -228,6 +229,8 @@ export interface ActiveSessionState {
   streaming: StreamingState | null;
   usage: Usage;
   boundModel: string | null;
+  /** Selected LLM profile alias; `null` means the session follows the default. */
+  profile: string | null;
   mode: ModeInfo | null;
   contextDigest: string | null;
   lastError: ErrorInfo | null;
@@ -406,6 +409,7 @@ export type Action =
   | { type: "intent/approvalDecide"; callId: string; decision: "grant" | "deny"; reason?: string }
   | { type: "intent/taskStop"; taskId: string }
   | { type: "intent/modeSet"; modeName: string }
+  | { type: "intent/profileSet"; profile: string }
   | { type: "file/open"; root: string; path: string; name: string }
   | { type: "file/loaded"; root: string; path: string; result: WorkspaceFileResult }
   | { type: "file/activate"; path: string }

@@ -110,6 +110,8 @@ export interface SnapshotData {
   approvals: ApprovalInfo[];
   usage: Usage;
   boundModel: string | null;
+  /** Selected profile alias; absent on gateways without `session.profile`. */
+  profile: string | null;
   mode: ModeInfo | null;
   contextDigest: string | null;
   lastError: ErrorInfo | null;
@@ -281,6 +283,15 @@ export type ViewFrame =
       errorInfo: ErrorInfo | null;
     })
   | (FrameMeta & { kind: "mode"; mode: ModeInfo })
+  | (FrameMeta & {
+      kind: "session.profile.changed";
+      from: string | null;
+      to: string;
+      fromDigest: string | null;
+      toDigest: string | null;
+      provider?: string;
+      model?: string;
+    })
   | (FrameMeta & { kind: "phase.changed"; from: string; to: string })
   | (FrameMeta & { kind: "error"; errorInfo: ErrorInfo; code?: string | null; round?: number })
   | (FrameMeta & { kind: "snapshot"; snapshot: SnapshotData })
@@ -410,6 +421,7 @@ function parseSnapshot(payload: Record<string, unknown>): SnapshotData {
       .filter((approval) => approval.callId !== ""),
     usage: asRecord(payload.usage) as Usage,
     boundModel: asString(payload.bound_model) ?? null,
+    profile: asString(payload.profile) ?? null,
     mode: parseMode(payload.mode),
     contextDigest: asString(payload.context_digest) ?? null,
     lastError: asErrorInfo(payload.last_error),
@@ -702,6 +714,21 @@ export function parseFrame(frame: FrameEnvelope): ViewFrame | null {
     case "mode": {
       const mode = parseMode(payload);
       return mode ? { ...m, kind: "mode", mode } : null;
+    }
+
+    case "session.profile.changed": {
+      const to = asString(payload.to);
+      if (!to) return null;
+      return {
+        ...m,
+        kind: "session.profile.changed",
+        from: asString(payload.from) ?? null,
+        to,
+        fromDigest: asString(payload.from_digest) ?? null,
+        toDigest: asString(payload.to_digest) ?? null,
+        provider: asString(payload.provider),
+        model: asString(payload.model),
+      };
     }
 
     case "phase.changed":

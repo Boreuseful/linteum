@@ -22,6 +22,7 @@ function activeSession(): ActiveSessionState {
     streaming: null,
     usage: {},
     boundModel: null,
+    profile: null,
     mode: null,
     contextDigest: null,
     lastError: null,
@@ -298,6 +299,7 @@ describe("reducer", () => {
         approvals: [],
         usage: { input_tokens: 7 },
         boundModel: "openai/gpt-test",
+        profile: null,
         mode: null,
         contextDigest: "digest",
         lastError: null,
@@ -418,6 +420,7 @@ describe("reducer", () => {
         approvals: [{ callId: "call-1", name: "bash" }],
         usage: {},
         boundModel: null,
+        profile: null,
         mode: null,
         contextDigest: null,
         lastError: null,
@@ -1239,6 +1242,7 @@ describe("reducer", () => {
           approvals: [],
           usage: {},
           boundModel: null,
+          profile: null,
           mode: { id: "builtin/code", name: "code", digest: "sha256:code" },
           contextDigest: null,
           lastError: null,
@@ -1299,6 +1303,7 @@ describe("reducer", () => {
           approvals: [],
           usage: {},
           boundModel: null,
+          profile: null,
           mode: { id: "builtin/code", name: "code", digest: "sha256:code" },
           contextDigest: null,
           lastError: null,
@@ -1897,6 +1902,117 @@ describe("reducer", () => {
       type: "command", name: "config.fallback.move",
       args: { from: 1, to: 0, expected_revision: "rev-1" },
     });
+  });
+
+  it("emits session.profile.set for an explicit model switch", () => {
+    const { effects } = reduce(state(), { type: "intent/profileSet", profile: "fast" });
+    expect(effects).toEqual([
+      {
+        type: "command",
+        name: "session.profile.set",
+        args: { profile: "fast" },
+        sessionId: "sess-1",
+      },
+    ]);
+  });
+
+  it("seeds the active profile from session metadata", () => {
+    const result = reduce(state(), {
+      type: "intent/openSession",
+      sessionId: "sess-2",
+      info: {
+        session_id: "sess-2",
+        created_at: 0,
+        updated_at: 0,
+        phase: "idle",
+        round: 0,
+        message_count: 0,
+        last_seq: 0,
+        metadata: { profile: "fast", profile_explicit: true },
+      },
+    });
+    expect(result.state.active?.profile).toBe("fast");
+  });
+
+  it("updates the active profile and its metadata on session.profile.changed", () => {
+    const base = state();
+    const withInfo: AppState = {
+      ...base,
+      active: {
+        ...base.active!,
+        profile: "fast",
+        info: {
+          session_id: "sess-1",
+          created_at: 0,
+          updated_at: 0,
+          phase: "idle",
+          round: 0,
+          message_count: 0,
+          last_seq: 0,
+          metadata: { profile: "fast", profile_explicit: true },
+        },
+      },
+    };
+    const result = reduce(withInfo, {
+      type: "gateway/frame",
+      frame: {
+        kind: "session.profile.changed",
+        wire: "session.profile.changed",
+        seq: 5,
+        ordinal: 0,
+        replay: false,
+        ephemeral: false,
+        sessionId: "sess-1",
+        from: "fast",
+        to: "slow",
+        fromDigest: "sha256:fast",
+        toDigest: "sha256:slow",
+        provider: "anthropic",
+        model: "claude-sonnet",
+      },
+    });
+    expect(result.state.active?.profile).toBe("slow");
+    expect(result.state.active?.info?.metadata?.profile).toBe("slow");
+    expect(result.state.active?.info?.metadata?.profile_explicit).toBe(true);
+  });
+
+  it("takes the profile from a snapshot over the cached metadata", () => {
+    const base = state();
+    const withProfile: AppState = {
+      ...base,
+      active: { ...base.active!, profile: "fast" },
+    };
+    const result = reduce(withProfile, {
+      type: "gateway/frame",
+      frame: {
+        kind: "snapshot",
+        wire: "snapshot",
+        seq: 2,
+        ordinal: 0,
+        replay: true,
+        ephemeral: false,
+        sessionId: "sess-1",
+        snapshot: {
+          lastSeq: 2,
+          phase: "idle",
+          round: 0,
+          busy: false,
+          pending: [],
+          streaming: null,
+          approvals: [],
+          usage: {},
+          boundModel: null,
+          profile: "slow",
+          mode: null,
+          contextDigest: null,
+          lastError: null,
+          background: [],
+          backgroundRunning: 0,
+          backgroundTaskIds: [],
+        },
+      },
+    });
+    expect(result.state.active?.profile).toBe("slow");
   });
 });
 

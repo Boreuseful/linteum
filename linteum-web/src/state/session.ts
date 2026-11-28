@@ -2,6 +2,12 @@ import type { SessionInfo, Usage } from "../protocol/commands";
 import type { SnapshotData } from "../protocol/frames";
 import type { ActiveSessionState } from "./types";
 
+/** The persisted profile alias, ignoring malformed metadata from old hosts. */
+function metadataProfile(info: SessionInfo | null): string | null {
+  const value = info?.metadata?.profile;
+  return typeof value === "string" && value !== "" ? value : null;
+}
+
 export function initialActiveSession(
   id: string,
   info: SessionInfo | null,
@@ -16,6 +22,7 @@ export function initialActiveSession(
     streaming: null,
     usage: {},
     boundModel: null,
+    profile: metadataProfile(info),
     mode: null,
     contextDigest: null,
     lastError: null,
@@ -78,6 +85,7 @@ export function applySnapshot(
       : null,
     usage: snapshot.usage ?? {},
     boundModel: snapshot.boundModel,
+    profile: snapshot.profile,
     mode: snapshot.mode,
     contextDigest: snapshot.contextDigest,
     lastError: snapshot.lastError,

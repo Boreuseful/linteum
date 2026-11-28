@@ -33,6 +33,7 @@ import {
   configUnsetArgs,
   modeSetArgs,
   pluginSetAllowedArgs,
+  profileSetArgs,
   sessionCreateArgs,
   sessionListArgs,
   sessionSubscribeArgs,
@@ -546,6 +547,19 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
           contextError: null,
         };
       }
+      break;
+    }
+
+    case "session.profile.changed": {
+      // The profile is per-session state: mirror it into the cached summary so
+      // the header and details agree with the binding the frame announced.
+      const info = next.info
+        ? {
+            ...next.info,
+            metadata: { ...(next.info.metadata ?? {}), profile: frame.to },
+          }
+        : null;
+      next = { ...next, profile: frame.to, info };
       break;
     }
 
@@ -1667,6 +1681,20 @@ export function reduce(state: AppState, action: Action): Reduced {
             type: "command",
             name: "session.mode.set",
             args: modeSetArgs(action.modeName),
+            sessionId: state.active.id,
+          },
+        ],
+      };
+
+    case "intent/profileSet":
+      if (!state.active) return noEffects(state);
+      return {
+        state,
+        effects: [
+          {
+            type: "command",
+            name: "session.profile.set",
+            args: profileSetArgs(action.profile),
             sessionId: state.active.id,
           },
         ],

@@ -119,6 +119,7 @@ describe("frame parsing", () => {
           { call_id: "call-1", name: "bash", side_effect: "write" },
         ],
         usage: { input_tokens: 10 },
+        profile: "fast",
         background: [
           { task_id: "task-1", name: "bash", status: "running" },
         ],
@@ -132,7 +133,30 @@ describe("frame parsing", () => {
       expect(parsed.snapshot.approvals[0]?.callId).toBe("call-1");
       expect(parsed.snapshot.background[0]?.taskId).toBe("task-1");
       expect(parsed.snapshot.usage.input_tokens).toBe(10);
+      expect(parsed.snapshot.profile).toBe("fast");
     }
+  });
+
+  it("parses session.profile.changed", () => {
+    const parsed = parseFrame(
+      frame("session.profile.changed", {
+        from: "fast",
+        to: "slow",
+        from_digest: "sha256:fast",
+        to_digest: "sha256:slow",
+        provider: "anthropic",
+        model: "claude-sonnet",
+      }),
+    );
+    expect(parsed).toMatchObject({
+      kind: "session.profile.changed",
+      from: "fast",
+      to: "slow",
+      fromDigest: "sha256:fast",
+      toDigest: "sha256:slow",
+      provider: "anthropic",
+      model: "claude-sonnet",
+    });
   });
 
   it("derives the mode id when the snapshot omits it", () => {
