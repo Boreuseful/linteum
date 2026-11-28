@@ -25,12 +25,15 @@ export function ModelPicker({ onClose }: { onClose: () => void }) {
   const { active, configuration, connection } = state;
   const { defaultProfile, names } = profileCatalog(configuration.fields);
   // The host only accepts a switch from exactly `idle` (paused sessions are
-  // rejected too), and a pending approval still blocks the turn.
+  // rejected too), and a pending approval still blocks the turn.  While the
+  // session is hydrating the subscribe snapshot has not been applied yet, so
+  // the current-profile marker is unreliable and a switch would race the
+  // replay.
   const busy =
     active !== null &&
     (active.phase !== "idle" || active.busy || active.approvals.length > 0);
   const offline = connection.status !== "ready";
-  const disabled = active === null || busy || offline;
+  const disabled = active === null || busy || offline || active.hydrating;
 
   // The catalogue lives in the `agent.profiles` section, which is also where a
   // scoped read receives `agent.default_profile`. Fetch it on open when the

@@ -480,7 +480,9 @@ describe("ProvidersSection profiles", () => {
         writable: true,
         schema: profilesSchema,
         fields: {
-          "agent.default_profile": field({ value: "default", source: "file" }),
+          // Deliberately not the literal name "default": a regression to
+          // hardcoding `default` as the badge target must fail these tests.
+          "agent.default_profile": field({ value: "fast", source: "file" }),
           "agent.profiles": field({
             value: {
               default: { provider: "openai", model: "gpt-default" },
@@ -504,8 +506,15 @@ describe("ProvidersSection profiles", () => {
     expect(html).toContain("gpt-default");
     expect(html).toContain("deepseek-chat");
     expect(html).not.toContain("agent.llm");
-    // One accent badge, on the profile named by agent.default_profile.
+    // One accent badge, on the profile named by agent.default_profile
+    // ("fast", not the literal name "default").
     expect(html.split('class="badge badge-accent"').length - 1).toBe(1);
+    const defaultName = html.indexOf(">default<");
+    const fastName = html.indexOf(">fast<");
+    const accent = html.indexOf('class="badge badge-accent"');
+    expect(fastName).toBeGreaterThan(defaultName);
+    // The badge row renders right after its profile name span.
+    expect(accent).toBeGreaterThan(fastName);
   });
 
   it("offers the same edit actions to the profile named default", () => {

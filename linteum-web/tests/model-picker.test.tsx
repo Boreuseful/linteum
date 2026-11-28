@@ -60,6 +60,16 @@ function openSession(id: string, metadata?: Record<string, unknown>): void {
   });
 }
 
+/** Complete the subscribe replay: the snapshot has been applied. */
+function hydrate(id: string): void {
+  store.dispatch({
+    type: "session/subscribed",
+    sessionId: id,
+    snapshotSeq: 0,
+    frames: [],
+  });
+}
+
 function phaseFrame(sessionId: string, to: string): ViewFrame {
   return {
     kind: "phase.changed",
@@ -144,6 +154,12 @@ describe("ModelPicker", () => {
     expect(currentBadge).toBeGreaterThan(beta);
   });
 
+  it("disables every profile while the session is hydrating", () => {
+    openSession("sess-hydrating", { profile: "alpha" });
+    const html = renderToStaticMarkup(<ModelPicker onClose={() => undefined} />);
+    expect(disabledCount(html)).toBe(2);
+  });
+
   it("disables every profile while the session is busy", () => {
     openSession("sess-busy", { profile: "alpha" });
     store.dispatch({ type: "gateway/frame", frame: phaseFrame("sess-busy", "thinking") });
@@ -175,8 +191,9 @@ describe("ModelPicker", () => {
     expect(html).toContain(en.overlays.profileOfflineHint);
   });
 
-  it("keeps the profiles enabled when idle and connected", () => {
+  it("keeps the profiles enabled when idle, hydrated and connected", () => {
     openSession("sess-idle", { profile: "alpha" });
+    hydrate("sess-idle");
     const html = renderToStaticMarkup(<ModelPicker onClose={() => undefined} />);
     expect(disabledCount(html)).toBe(0);
   });
