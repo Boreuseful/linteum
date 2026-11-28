@@ -1507,7 +1507,7 @@ describe("reducer", () => {
   it("loads config before any session exists", () => {
     const { state: next, effects } = reduce(state(), {
       type: "intent/refreshConfig",
-      sections: ["agent.llm"],
+      sections: ["agent.profiles"],
     });
     expect(next.configuration.loading).toBe(true);
     expect(effects).toEqual([
@@ -1515,7 +1515,7 @@ describe("reducer", () => {
         type: "command",
         name: "config.get",
         args: {
-          sections: ["agent.llm"],
+          sections: ["agent.profiles"],
           include_schema: true,
         },
       },
@@ -1536,7 +1536,7 @@ describe("reducer", () => {
       },
       {
         type: "intent/saveConfig",
-        changes: { "agent.llm.model": "x" },
+        changes: { "agent.profiles.default.model": "x" },
         expectedRevision: "",
       },
     );
@@ -1552,7 +1552,7 @@ describe("reducer", () => {
       },
       {
         type: "intent/saveConfig",
-        changes: { "agent.llm.model": "x" },
+        changes: { "agent.profiles.default.model": "x" },
         expectedRevision: "rev",
       },
     );
@@ -1649,7 +1649,7 @@ describe("reducer", () => {
       type: "command",
       name: "config.get",
       args: {
-        sections: ["agent.llm", "agent.profiles"],
+        sections: ["agent.profiles"],
         include_schema: false,
       },
     });
@@ -1664,7 +1664,7 @@ describe("reducer", () => {
           ...base.configuration,
           saving: true,
           revision: "rev-1",
-          draftSections: { "agent.llm": true },
+          draftSections: { "agent.profiles": true },
           dirty: true,
         },
       },
@@ -1680,12 +1680,12 @@ describe("reducer", () => {
           },
           warnings: [],
         },
-        sections: ["agent.llm"],
+        sections: ["agent.profiles"],
       },
     );
     expect(next.configuration.revision).toBe("rev-2");
     expect(next.configuration.loading).toBe(true);
-    expect(next.configuration.draftSections["agent.llm"]).toBe(false);
+    expect(next.configuration.draftSections["agent.profiles"]).toBe(false);
     expect(next.configuration.dirty).toBe(false);
   });
 
@@ -1697,7 +1697,7 @@ describe("reducer", () => {
         configuration: {
           ...base.configuration,
           fields: {
-            "agent.llm.model": {
+            "agent.profiles.default.model": {
               value: "gpt-4o-mini",
               source: "file",
               secret: false,
@@ -1732,7 +1732,7 @@ describe("reducer", () => {
         fieldsIncluded: true,
       },
     );
-    expect(next.configuration.fields["agent.llm.model"]?.value).toBe(
+    expect(next.configuration.fields["agent.profiles.default.model"]?.value).toBe(
       "gpt-4o-mini",
     );
     expect(next.configuration.fields["agent.context.policy"]?.value).toBe(
@@ -1751,7 +1751,7 @@ describe("reducer", () => {
         configuration: {
           ...base.configuration,
           fields: {
-            "agent.llm.model": {
+            "agent.profiles.default.model": {
               value: "gpt-4o-mini",
               source: "file",
               secret: false,
@@ -1777,7 +1777,7 @@ describe("reducer", () => {
         fieldsIncluded: false,
       },
     );
-    expect(next.configuration.fields["agent.llm.model"]?.value).toBe(
+    expect(next.configuration.fields["agent.profiles.default.model"]?.value).toBe(
       "gpt-4o-mini",
     );
     expect(next.configuration.schema).toEqual({ version: 1, sections: [] });
@@ -1916,7 +1916,7 @@ describe("phase 3 recovery and schema completeness", () => {
         runtimeScopes: {},
         issues: [],
       },
-      sections: ["agent.llm"],
+      sections: ["agent.profiles"],
       fieldsIncluded: true,
     });
     expect(scoped.state.configuration.schemaComplete).toBe(false);
@@ -2072,7 +2072,7 @@ describe("config push (phase 4)", () => {
         ...INITIAL_CONFIGURATION,
         revision: "rev-1",
         loadedSections: {
-          "agent.llm": { loading: false, error: null, loadedAtRevision: "rev-1" },
+          "agent.profiles": { loading: false, error: null, loadedAtRevision: "rev-1" },
           logging: { loading: false, error: null, loadedAtRevision: "rev-1" },
         },
         ...overrides,
@@ -2106,7 +2106,7 @@ describe("config push (phase 4)", () => {
     expect(effect.type).toBe("command");
     if (effect.type === "command") {
       expect(effect.name).toBe("config.get");
-      expect(effect.args.sections).toEqual(["agent.llm", "logging"]);
+      expect(effect.args.sections).toEqual(["agent.profiles", "logging"]);
       expect(effect.args.include_schema).toBe(false);
     }
   });
@@ -2115,12 +2115,12 @@ describe("config push (phase 4)", () => {
     const result = reduce(configState({ dirty: true }), {
       type: "configuration/changed",
       revision: "rev-2",
-      keys: [{ key: "agent.llm.model", scope: "new_session" }],
+      keys: [{ key: "agent.profiles.default.model", scope: "new_session" }],
     });
     expect(result.state.configuration.revision).toBe("rev-1");
     expect(result.state.configuration.remoteRevision).toBe("rev-2");
     expect(result.state.configuration.remoteChangedKeys).toEqual([
-      { key: "agent.llm.model", scope: "new_session" },
+      { key: "agent.profiles.default.model", scope: "new_session" },
     ]);
     expect(result.effects).toEqual([]);
   });
@@ -2129,7 +2129,7 @@ describe("config push (phase 4)", () => {
     const result = reduce(configState({ remoteEpoch: 3 }), {
       type: "configuration/changed",
       revision: "rev-1",
-      keys: [{ key: "agent.llm.model", scope: "new_session" }],
+      keys: [{ key: "agent.profiles.default.model", scope: "new_session" }],
     });
     expect(result.state.configuration.remoteEpoch).toBe(3);
     expect(result.effects).toEqual([]);
@@ -2167,7 +2167,7 @@ describe("config push (phase 4)", () => {
       {
         type: "configuration/loaded",
         result: loadedResult,
-        sections: ["agent.llm", "logging"],
+        sections: ["agent.profiles", "logging"],
         fieldsIncluded: true,
         remoteEpochAtRequest: 1,
       },
@@ -2227,7 +2227,7 @@ describe("config push (phase 4)", () => {
         schema: {
           version: 1,
           sections: [
-            { key: "agent.llm", title: "Model", title_i18n: {}, fields: [] },
+            { key: "agent.profiles", title: "Model", title_i18n: {}, fields: [] },
             { key: "logging", title: "Logging", title_i18n: {}, fields: [] },
           ],
         },
@@ -2237,7 +2237,7 @@ describe("config push (phase 4)", () => {
       remoteEpochAtRequest: 0,
     });
     expect(Object.keys(boot.state.configuration.loadedSections).sort()).toEqual([
-      "agent.llm", "logging",
+      "agent.profiles", "logging",
     ]);
 
     const pushed = reduce(boot.state, {
@@ -2252,7 +2252,7 @@ describe("config push (phase 4)", () => {
     if (effect.type === "command") {
       expect(effect.name).toBe("config.get");
       expect([...(effect.args.sections as string[])].sort()).toEqual([
-        "agent.llm", "logging",
+        "agent.profiles", "logging",
       ]);
     }
   });
@@ -2299,7 +2299,7 @@ describe("config push (phase 4)", () => {
       {
         type: "configuration/loaded",
         result: loadedResult,
-        sections: ["agent.llm"],
+        sections: ["agent.profiles"],
         fieldsIncluded: true,
         remoteEpochAtRequest: 1,
       },
@@ -2321,7 +2321,7 @@ describe("config push (phase 4)", () => {
       {
         type: "configuration/loaded",
         result: loadedResult,
-        sections: ["agent.llm", "logging"],
+        sections: ["agent.profiles", "logging"],
         fieldsIncluded: true,
         remoteEpochAtRequest: 0,
       },
@@ -2347,7 +2347,7 @@ describe("config push (phase 4)", () => {
       {
         type: "configuration/loaded",
         result: loadedResult,
-        sections: ["agent.llm", "logging"],
+        sections: ["agent.profiles", "logging"],
         fieldsIncluded: true,
         remoteEpochAtRequest: 0,
       },

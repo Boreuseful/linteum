@@ -18,12 +18,11 @@ import type { Locale, Strings } from "../../strings";
 
 /**
  * Sections not shown in the web settings sidebar:
- * - agent.llm / agent.profiles: dedicated Providers page;
+ * - agent.profiles: dedicated Providers page;
  * - ui.*: TUI/client display preferences; the web owns theme/locale in its own
  *   General/Appearance pages.
  */
 export const EXCLUDED_SECTIONS = new Set([
-  "agent.llm",
   "agent.profiles",
   "ui",
 ]);

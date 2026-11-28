@@ -127,7 +127,7 @@ export function configEditorDraft(
   fields: Record<string, ConfigFieldValue>,
   draft: Record<string, unknown>,
   secrets: Record<string, SecretEdit>,
-): { section: "agent.llm" | "agent.profiles"; dirty: boolean } | null {
+): { section: "agent.profiles"; dirty: boolean } | null {
   if (!editor || editor.kind === "duplicate") return null;
   const existing = editor.kind === "profile" && editor.name
     ? profileValues(fields, editor.name)
@@ -138,32 +138,11 @@ export function configEditorDraft(
   const changes = isFallback
     ? collectFallbackChanges(draft, existing, secrets)
     : collectProfileChanges(draft, existing, secrets);
-  return {
-    section: editor.kind === "profile" && editor.name === "default"
-      ? "agent.llm"
-      : "agent.profiles",
-    dirty: Object.keys(changes).length > 0,
-  };
+  return { section: "agent.profiles", dirty: Object.keys(changes).length > 0 };
 }
 
-/** LLM profile leaves; the `default` profile is the `agent.llm.*` section. */
-export const PROFILE_FIELDS = [
-  "provider",
-  "model",
-  "openai_mode",
-  "api_key",
-  "base_url",
-  "timeout",
-  "temperature",
-  "max_tokens",
-  "top_p",
-  "reasoning_effort",
-  "thinking",
-] as const;
-
-/** Names a profile may never take: `default` and the secret leaf names. */
-const RESERVED_PROFILE_NAMES = new Set([
-  "default",
+/** Names a profile may never take: the secret leaf names. */
+export const RESERVED_PROFILE_NAMES: ReadonlySet<string> = new Set([
   "api_key",
   "password",
   "secret",
@@ -302,7 +281,12 @@ export function configKeySection(
   return index > 0 ? key.slice(0, index) : key;
 }
 
-/** Default profile name plus the sorted named-profile catalogue. */
+/**
+ * Default profile pointer plus the sorted catalogue of `agent.profiles` keys.
+ *
+ * The catalogue is never synthesized: a profile named `default` is an ordinary
+ * profile, and an absent pointer yields an empty name rather than a fallback.
+ */
 export function profileCatalog(fields: Record<string, ConfigFieldValue>): {
   defaultProfile: string;
   names: string[];
@@ -310,23 +294,16 @@ export function profileCatalog(fields: Record<string, ConfigFieldValue>): {
   const defaultProfile = fields["agent.default_profile"]?.value;
   const profiles = fields["agent.profiles"]?.value;
   return {
-    defaultProfile: typeof defaultProfile === "string" ? defaultProfile : "default",
+    defaultProfile: typeof defaultProfile === "string" ? defaultProfile : "",
     names: isRecord(profiles) ? Object.keys(profiles).sort() : [],
   };
 }
 
-/** Values for the `default` (`agent.llm.*`) or a named profile. */
+/** Values for one entry of `agent.profiles`. */
 export function profileValues(
   fields: Record<string, ConfigFieldValue>,
   name: string,
 ): Record<string, unknown> {
-  if (name === "default") {
-    const values: Record<string, unknown> = {};
-    for (const field of PROFILE_FIELDS) {
-      values[field] = fields[`agent.llm.${field}`]?.value;
-    }
-    return values;
-  }
   const profiles = fields["agent.profiles"]?.value;
   if (!isRecord(profiles)) return {};
   const entry = profiles[name];

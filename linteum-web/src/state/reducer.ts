@@ -1366,7 +1366,7 @@ export function reduce(state: AppState, action: Action): Reduced {
       const draftSections = { ...cfg.draftSections };
       for (const section of action.sections ?? []) draftSections[section] = false;
       const loaded = Object.keys(cfg.loadedSections);
-      const target = loaded.length > 0 ? loaded : ["agent.llm", "agent.profiles"];
+      const target = loaded.length > 0 ? loaded : ["agent.profiles"];
       return {
         state: {
           ...state,

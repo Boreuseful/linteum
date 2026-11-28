@@ -287,7 +287,6 @@ export class GatewayController {
     const state = store.getState();
     const sections = new Set<string>();
     if (name?.startsWith("config.profile.") || name?.startsWith("config.fallback.")) {
-      sections.add("agent.llm");
       sections.add("agent.profiles");
     } else {
       for (const change of result.changes) {

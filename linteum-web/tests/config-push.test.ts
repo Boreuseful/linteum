@@ -16,13 +16,13 @@ describe("config push coalescing", () => {
 
   it("keeps the latest revision and the key union", () => {
     const merged = mergeConfigPushes(
-      { revision: "rev-2", keys: [{ key: "agent.llm.model", scope: "new_session" }] },
+      { revision: "rev-2", keys: [{ key: "agent.profiles.default.model", scope: "new_session" }] },
       { revision: "rev-3", keys: [{ key: "logging.level", scope: "live" }] },
     );
     expect(merged).toEqual({
       revision: "rev-3",
       keys: [
-        { key: "agent.llm.model", scope: "new_session" },
+        { key: "agent.profiles.default.model", scope: "new_session" },
         { key: "logging.level", scope: "live" },
       ],
     });
@@ -51,7 +51,7 @@ describe("config push coalescing", () => {
 
     coalescer.push({
       revision: "rev-2",
-      keys: [{ key: "agent.llm.model", scope: "new_session" }],
+      keys: [{ key: "agent.profiles.default.model", scope: "new_session" }],
     });
     vi.advanceTimersByTime(99);
     expect(emitted).toEqual([]);
@@ -65,7 +65,7 @@ describe("config push coalescing", () => {
       {
         revision: "rev-3",
         keys: [
-          { key: "agent.llm.model", scope: "new_session" },
+          { key: "agent.profiles.default.model", scope: "new_session" },
           { key: "logging.level", scope: "live" },
         ],
       },

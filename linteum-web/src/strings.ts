@@ -180,7 +180,7 @@ export const en = {
     providersPending:
       "The gateway does not expose a configuration interface.",
     profilesUnsupported:
-      "This gateway only supports the basic agent.llm editor; named profiles and the fallback chain need the config.profiles feature.",
+      "This gateway does not support managing LLM profiles; it needs the config.profiles feature.",
     provider: "Provider",
     providerModel: "Model",
     providerBaseUrl: "Base URL",
@@ -291,7 +291,6 @@ export const en = {
     profileName: "Profile name",
     profileNameHint:
       "Use 1-64 characters from letters, digits, dots, dashes and underscores.",
-    profileReadOnly: "This reserved name is read-only in the web client.",
     profileInUse: "This profile is still referenced and cannot be deleted.",
     profileInUseSessions: "Used by {count} historical sessions.",
     profileExists: "A profile with this name already exists.",
@@ -438,7 +437,7 @@ export const en = {
     titleLabel: "Title (optional)",
     profileLabel: "Profile (optional)",
     sessionProfileDefault: "Default profile",
-    sessionProfileDefaultLlm: "default (agent.llm)",
+    sessionProfileDefaultLlm: "Default profile (follows agent.default_profile)",
     sessionProfileHint:
       "Defaults to the gateway's configured default profile; pick a named profile to pin this session.",
     create: "Create session",
@@ -768,7 +767,7 @@ export const zhCN: Strings = {
       "供应商、模型和 API Key 控制 agent 使用的 LLM 服务，由 agent 统一管理。",
     providersPending: "当前网关不提供配置接口。",
     profilesUnsupported:
-      "此网关仅支持基础的 agent.llm 编辑器；命名配置档和 Fallback 链需要网关支持 config.profiles 功能。",
+      "此网关不支持管理 LLM 配置档；需要网关支持 config.profiles 功能。",
     provider: "供应商",
     providerModel: "模型",
     providerBaseUrl: "Base URL",
@@ -872,7 +871,6 @@ export const zhCN: Strings = {
     profileSetDefault: "设为默认",
     profileName: "配置档名称",
     profileNameHint: "使用 1-64 个字母、数字、点、短横线或下划线。",
-    profileReadOnly: "该保留名称在 Web 客户端中为只读。",
     profileInUse: "该配置档仍被引用，无法删除。",
     profileInUseSessions: "有 {count} 个历史会话正在使用。",
     profileExists: "同名配置档已存在。",
@@ -1018,7 +1016,7 @@ export const zhCN: Strings = {
     titleLabel: "标题（可选）",
     profileLabel: "配置档（可选）",
     sessionProfileDefault: "默认配置档",
-    sessionProfileDefaultLlm: "default（agent.llm）",
+    sessionProfileDefaultLlm: "默认配置档（跟随 agent.default_profile）",
     sessionProfileHint:
       "默认使用网关配置的默认配置档；选择命名配置档可将会话固定到该配置档。",
     create: "创建会话",

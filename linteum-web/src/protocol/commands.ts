@@ -427,6 +427,8 @@ export interface ConfigFieldSpec {
   section: string;
   item_type: string;
   item_section: string;
+  /** Field template for map/list-of-object leaves such as `agent.profiles`. */
+  item_fields?: ConfigFieldSpec[];
 }
 
 export interface ConfigSchemaSection {
@@ -617,6 +619,9 @@ function parseConfigFieldSpec(value: unknown): ConfigFieldSpec | null {
     section: asString(record.section) ?? "",
     item_type: asString(record.item_type) ?? "",
     item_section: asString(record.item_section) ?? "",
+    item_fields: asArray(record.item_fields)
+      .map(parseConfigFieldSpec)
+      .filter((field): field is ConfigFieldSpec => field !== null),
   };
 }
 

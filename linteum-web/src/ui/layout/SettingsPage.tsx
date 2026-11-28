@@ -18,7 +18,6 @@ import { store, useAppState } from "../../hooks/useStore";
 import type { ConfigFieldSpec } from "../../protocol/commands";
 import type { ErrorInfo } from "../../protocol/envelope";
 import {
-  PROFILE_FIELDS,
   collectFallbackChanges,
   collectProfileChanges,
   configEditorDraft,
@@ -66,22 +65,6 @@ const FIXED_ICONS: Record<FixedSectionId, LucideIcon> = {
 };
 
 const THEMES: ThemeChoice[] = ["dark", "light", "mono", "system"];
-
-/** Dotted prefix of the default (`agent.llm.*`) profile fields. */
-const PROFILE_PREFIX = "agent.llm.";
-
-/**
- * Names that collide with reserved keys or lookup paths. Legacy config files
- * may still contain them; the web client shows those cards read-only because
- * `config.profile.set` would target `agent.llm` or a secret leaf instead.
- */
-const READ_ONLY_PROFILE_NAMES = new Set([
-  "default",
-  "api_key",
-  "password",
-  "secret",
-  "token",
-]);
 
 interface SecretMeta {
   set: boolean;
@@ -142,12 +125,6 @@ function profileNameErrorText(
     case "exists":
       return strings.settings.profileExists;
   }
-}
-
-function bareProfileField(spec: ConfigFieldSpec): string {
-  return spec.key.startsWith(PROFILE_PREFIX)
-    ? spec.key.slice(PROFILE_PREFIX.length)
-    : spec.key;
 }
 
 function displayValue(value: unknown): string {
@@ -401,27 +378,27 @@ function scopeLabel(strings: Strings, scope: string): string {
 
 function providerFieldLabel(strings: Strings, spec: ConfigFieldSpec): string {
   switch (spec.key) {
-    case "agent.llm.provider":
+    case "provider":
       return strings.settings.provider;
-    case "agent.llm.model":
+    case "model":
       return strings.settings.providerModel;
-    case "agent.llm.base_url":
+    case "base_url":
       return strings.settings.providerBaseUrl;
-    case "agent.llm.api_key":
+    case "api_key":
       return strings.settings.providerApiKey;
-    case "agent.llm.openai_mode":
+    case "openai_mode":
       return strings.settings.providerOpenaiMode;
-    case "agent.llm.timeout":
+    case "timeout":
       return strings.settings.configTimeout;
-    case "agent.llm.temperature":
+    case "temperature":
       return strings.settings.configTemperature;
-    case "agent.llm.max_tokens":
+    case "max_tokens":
       return strings.settings.configMaxTokens;
-    case "agent.llm.top_p":
+    case "top_p":
       return strings.settings.configTopP;
-    case "agent.llm.reasoning_effort":
+    case "reasoning_effort":
       return strings.settings.configReasoningEffort;
-    case "agent.llm.thinking":
+    case "thinking":
       return strings.settings.configThinking;
     default:
       return spec.title;
@@ -435,7 +412,6 @@ function ProfileFields({
   secrets,
   secretMeta,
   disabled,
-  locked,
   fieldError,
   onChange,
   onSecret,
@@ -446,7 +422,6 @@ function ProfileFields({
   secrets: Record<string, SecretEdit>;
   secretMeta: Record<string, SecretMeta>;
   disabled: boolean;
-  locked: ReadonlySet<string>;
   fieldError: { field: string; message: string } | null;
   onChange: (field: string, value: unknown) => void;
   onSecret: (field: string, edit: SecretEdit) => void;
@@ -456,9 +431,8 @@ function ProfileFields({
   return (
     <>
       {specs.map((spec) => {
-        const field = bareProfileField(spec);
-        const fieldLocked = locked.has(field);
-        const fieldDisabled = disabled || fieldLocked;
+        const field = spec.key;
+        const fieldDisabled = disabled;
         const value = Object.prototype.hasOwnProperty.call(draft, field)
           ? draft[field]
           : values[field] !== undefined
@@ -512,7 +486,7 @@ function ProfileFields({
                       : strings.settings.providerNone
                   }
                 />
-                {!disabled && !fieldLocked ? (
+                {!disabled ? (
                   <>
                     <button
                       type="button"
@@ -669,11 +643,6 @@ function ProfileFields({
               {providerFieldLabel(strings, spec)}
             </label>
             {control}
-            {fieldLocked ? (
-              <span className="small muted">
-                {strings.settings.configEnvLocked}
-              </span>
-            ) : null}
             {spec.description ? (
               <span className="small muted">{spec.description}</span>
             ) : null}
@@ -687,13 +656,13 @@ function ProfileFields({
   );
 }
 
-function ProvidersSection() {
+export function ProvidersSection() {
   const strings = useStrings();
   const { connection, configuration } = useAppState();
   const connected = connection.status === "ready";
   const supported = connection.features.includes("config");
-  // Profile/fallback commands are only safe when the gateway advertises the
-  // dedicated feature; otherwise fall back to the plain agent.llm editor.
+  // Profile/fallback commands need the dedicated feature; there is no generic
+  // dotted-key editor for LLM settings.
   const profilesSupported =
     supported && connection.features.includes("config.profiles");
   const [editor, setEditor] = useState<ProfileEditor | null>(null);
@@ -727,7 +696,7 @@ function ProvidersSection() {
 
   useEffect(() => {
     if (connected && supported) {
-      controller.refreshConfig(["agent.llm", "agent.profiles"]);
+      controller.refreshConfig(["agent.profiles"]);
     }
   }, [connected, supported, connection.instanceId]);
 
@@ -765,20 +734,15 @@ function ProvidersSection() {
   }, [configuration.error, pendingDelete]);
 
   const section = configuration.schema?.sections.find(
-    (candidate) => candidate.key === "agent.llm",
+    (candidate) => candidate.key === "agent.profiles",
   );
-  const profileSpecs = section
-    ? PROFILE_FIELDS.map((field) =>
-        section.fields.find((spec) => spec.key === `${PROFILE_PREFIX}${field}`),
-      ).filter((spec): spec is ConfigFieldSpec => spec !== undefined)
-    : [];
+  // Profile and fallback entries share the LLMConfig field template emitted on
+  // the composite `agent.profiles` / `agent.fallbacks` leaves.
+  const profileSpecs = section?.fields.find(
+    (spec) => spec.key === "agent.profiles",
+  )?.item_fields ?? [];
 
-  const { defaultProfile, names: catalogNames } = profileCatalog(
-    configuration.fields,
-  );
-  // `agent.profiles.default` is reserved and would collide with the
-  // `agent.llm` default card / select option.
-  const names = catalogNames.filter((name) => name !== "default");
+  const { defaultProfile, names } = profileCatalog(configuration.fields);
   const defaultField = configuration.fields["agent.default_profile"];
   const profilesField = configuration.fields["agent.profiles"];
   const fallbacksField = configuration.fields["agent.fallbacks"];
@@ -788,7 +752,6 @@ function ProvidersSection() {
   const fallbackList = Array.isArray(fallbacksField?.value)
     ? fallbacksField.value
     : [];
-  const defaultValues = profileValues(configuration.fields, "default");
 
   const canMutate =
     connected &&
@@ -801,11 +764,9 @@ function ProvidersSection() {
 
   const profileIssues = configuration.issues.filter(
     (issue) =>
-      issue.key === "agent.llm" ||
       issue.key === "agent.default_profile" ||
       issue.key.startsWith("agent.profiles") ||
-      issue.key.startsWith("agent.fallbacks") ||
-      issue.key.startsWith(PROFILE_PREFIX),
+      issue.key.startsWith("agent.fallbacks"),
   );
 
   const errorKey = configErrorKey(configuration.error);
@@ -878,7 +839,7 @@ function ProvidersSection() {
 
   const cancelDelete = () => {
     setPendingDelete(null);
-    controller.refreshConfig(["agent.llm", "agent.profiles"]);
+    controller.refreshConfig(["agent.profiles"]);
   };
 
   const pendingDeleteError =
@@ -910,11 +871,7 @@ function ProvidersSection() {
   const renderEditor = () => {
     if (!editor) return null;
     const current = editor;
-    if (
-      current.kind === "profile" &&
-      current.name !== "default" &&
-      profilesLocked
-    ) {
+    if (current.kind === "profile" && profilesLocked) {
       return null;
     }
     if (
@@ -1000,42 +957,22 @@ function ProvidersSection() {
       complete &&
       (!isNewProfile || (nameDraft !== "" && nameError === null));
 
-    // Secrets in `agent.profiles` / `agent.fallbacks` are masked maps; only
-    // `agent.llm.*` exposes per-leaf `set` / `masked` metadata.
+    // Secrets inside `agent.profiles` / `agent.fallbacks` arrive already
+    // masked in the composite map value.
     const secretMeta: Record<string, SecretMeta> = {};
     for (const spec of profileSpecs) {
       if (!spec.secret) continue;
-      const field = bareProfileField(spec);
-      if (current.kind === "profile" && current.name === "default") {
-        const leaf = configuration.fields[spec.key];
-        secretMeta[field] = {
-          set: leaf?.set === true,
-          masked: leaf?.masked ?? null,
-        };
-      } else {
-        const raw = existing[field];
-        secretMeta[field] = {
-          set: raw !== null && raw !== undefined && raw !== "",
-          masked: typeof raw === "string" ? raw : null,
-        };
-      }
-    }
-
-    const locked = new Set<string>();
-    if (current.kind === "profile" && current.name === "default") {
-      for (const spec of profileSpecs) {
-        if (configuration.fields[spec.key]?.source === "env") {
-          locked.add(bareProfileField(spec));
-        }
-      }
+      const raw = existing[spec.key];
+      secretMeta[spec.key] = {
+        set: raw !== null && raw !== undefined && raw !== "",
+        masked: typeof raw === "string" ? raw : null,
+      };
     }
 
     let fieldError: { field: string; message: string } | null = null;
     const errorPrefix =
       current.kind === "profile"
-        ? current.name === "default"
-          ? "agent.llm"
-          : `agent.profiles.${current.name}`
+        ? `agent.profiles.${current.name}`
         : current.kind === "new-profile"
           ? `agent.profiles.${nameDraft}`
           : current.kind === "fallback"
@@ -1048,23 +985,13 @@ function ProvidersSection() {
       errorKey.startsWith(`${errorPrefix}.`)
     ) {
       const field = errorKey.slice(errorPrefix.length + 1);
-      if ((PROFILE_FIELDS as readonly string[]).includes(field)) {
+      if (profileSpecs.some((spec) => spec.key === field)) {
         fieldError = { field, message: configuration.error.message };
       }
     }
 
     const save = () => {
       if (current.kind === "profile") {
-        if (current.name === "default" && !profilesSupported) {
-          // Without config.profiles the gateway has no profile commands;
-          // edit agent.llm through the generic dotted config.set.
-          const dotted: Record<string, unknown> = {};
-          for (const [field, value] of Object.entries(changes)) {
-            dotted[`${PROFILE_PREFIX}${field}`] = value;
-          }
-          controller.saveConfig(dotted, configuration.revision);
-          return;
-        }
         controller.saveProfile(current.name, changes);
       } else if (current.kind === "new-profile") {
         controller.saveProfile(nameDraft, changes);
@@ -1135,7 +1062,6 @@ function ProvidersSection() {
           secrets={secrets}
           secretMeta={secretMeta}
           disabled={!canMutate}
-          locked={locked}
           fieldError={fieldError}
           onChange={updateDraft}
           onSecret={updateSecret}
@@ -1162,7 +1088,7 @@ function ProvidersSection() {
       <h2>{strings.settings.providers}</h2>
       <p className="settings-section-desc">{strings.settings.providersHint}</p>
 
-      <ConfigSyncBanner sections={["agent.llm", "agent.profiles"]} />
+      <ConfigSyncBanner sections={["agent.profiles"]} />
 
       {!connected ? (
         <p className="settings-section-desc">{strings.settings.pluginsOffline}</p>
@@ -1225,7 +1151,7 @@ function ProvidersSection() {
           </span>
           <button
             className="btn btn-sm"
-            onClick={() => controller.refreshConfig(["agent.llm", "agent.profiles"])}
+            onClick={() => controller.refreshConfig(["agent.profiles"])}
           >
             <RefreshCw size={13} /> {strings.settings.configReload}
           </button>
@@ -1251,8 +1177,7 @@ function ProvidersSection() {
                   )
                 }
               >
-                <option value="default">default</option>
-                {defaultProfile !== "default" && !names.includes(defaultProfile) ? (
+                {defaultProfile !== "" && !names.includes(defaultProfile) ? (
                   <option value={defaultProfile}>{defaultProfile}</option>
                 ) : null}
                 {names.map((name) => (
@@ -1288,48 +1213,9 @@ function ProvidersSection() {
           ) : null}
 
           <div className="settings-profile-list">
-            <div className="settings-profile">
-              <div className="settings-profile-info">
-                <div className="settings-profile-head">
-                  <span className="badge">default</span>
-                  {defaultProfile === "default" ? (
-                    <span className="badge badge-accent">
-                      {strings.settings.profileDefault}
-                    </span>
-                  ) : null}
-                  <span className="mono small muted">agent.llm</span>
-                </div>
-                <span className="small muted">
-                  {displayValue(defaultValues.provider)} /{" "}
-                  {displayValue(defaultValues.model)}
-                </span>
-              </div>
-              {!profilesLocked ? (
-                <div className="settings-profile-actions">
-                  <button
-                    className="btn btn-sm"
-                    disabled={!canMutate}
-                    onClick={() => openProfile("default")}
-                  >
-                    {strings.settings.profileEdit}
-                  </button>
-                  {profilesSupported ? (
-                    <button
-                      className="btn btn-sm"
-                      disabled={!canMutate}
-                      onClick={() => openDuplicate("default")}
-                    >
-                      {strings.settings.profileDuplicate}
-                    </button>
-                  ) : null}
-                </div>
-              ) : null}
-            </div>
-
             {profilesSupported
               ? names.map((name) => {
                   const values = profileValues(configuration.fields, name);
-                  const readOnly = READ_ONLY_PROFILE_NAMES.has(name);
                   return (
                     <div className="settings-profile" key={name}>
                       <div className="settings-profile-info">
@@ -1345,13 +1231,8 @@ function ProvidersSection() {
                           {displayValue(values.provider)} /{" "}
                           {displayValue(values.model)}
                         </span>
-                        {readOnly ? (
-                          <span className="small muted">
-                            {strings.settings.profileReadOnly}
-                          </span>
-                        ) : null}
                       </div>
-                      {!profilesLocked && !readOnly ? (
+                      {!profilesLocked ? (
                         <div className="settings-profile-actions">
                           <button
                             className="btn btn-sm"
