@@ -355,8 +355,9 @@ ordering:
 API key 环境变量（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、
 `DEEPSEEK_API_KEY`、`MOONSHOT_API_KEY`、`DASHSCOPE_API_KEY`、
 `ZHIPU_API_KEY`、`SILICONFLOW_API_KEY`）；`openai_compatible` 和未知
-provider 必须提供 `base_url`。共享同一 provider 的 profile 必须在
-`base_url`、`api_key` 和 `openai_mode` 上保持一致。
+provider 必须提供 `base_url`。provider 名表示协议类型，而不是单一服务：
+profile 与 fallback 可以共享同一 provider，但使用不同的端点、凭据和请求
+参数，因为每个 profile/fallback 都有独立的 adapter。
 
 ### 升级到 config v2
 

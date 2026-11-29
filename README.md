@@ -384,8 +384,10 @@ Built-in providers are `openai`, `openai_compatible`, `anthropic`, `deepseek`,
 endpoint and API-key environment variable (`OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `MOONSHOT_API_KEY`,
 `DASHSCOPE_API_KEY`, `ZHIPU_API_KEY`, `SILICONFLOW_API_KEY`);
-`openai_compatible` and unknown providers require `base_url`. Profiles that
-share a provider must agree on `base_url`, `api_key`, and `openai_mode`.
+`openai_compatible` and unknown providers require `base_url`. A provider name
+is the protocol kind, not a single service: profiles and fallbacks may share a
+provider while using different endpoints, credentials, and request defaults,
+because each profile/fallback gets its own adapter.
 
 ### Upgrading to config v2
 

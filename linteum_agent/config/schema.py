@@ -17,7 +17,6 @@ Design reference: ``test/new_event_dirvent/tmp_design_doc/config-design-v0.1.md`
 from __future__ import annotations
 
 import math
-import os
 import re
 from collections.abc import Mapping as ABCMapping
 from dataclasses import MISSING, dataclass, field, fields, is_dataclass
@@ -313,9 +312,9 @@ class AgentSettings:
     candidates tried after the selected profile fails, using the runtime
     router's alias chain.
 
-    One adapter is registered per provider, so profiles sharing a provider must
-    agree on ``base_url`` / ``api_key`` / ``openai_mode``.  Use distinct
-    provider names when those differ (see validation).
+    A provider name is the protocol kind, not a single service: profiles and
+    fallbacks may share it while pointing at different endpoints, credentials
+    and request defaults.  Each entry owns its adapter (Task 11).
     """
 
     default_profile: str = "default"
@@ -764,32 +763,6 @@ _MODE_NAME = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _PLUGIN_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 #: Plugin secrets are only injected through an environment variable (§4.2).
 _PLUGIN_SECRET_REF = re.compile(r"^env:[A-Za-z_][A-Za-z0-9_]*$")
-_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
-
-
-def _resolve_env_text(value: Optional[str]) -> Optional[str]:
-    """Resolve ``${VAR}`` for *comparison* only (the file keeps the reference)."""
-    if not isinstance(value, str):
-        return value
-    return _ENV_REF.sub(
-        lambda match: os.environ.get(match.group(1), match.group(0)), value
-    )
-
-
-def _resolved_api_key(llm: LLMConfig) -> Optional[str]:
-    key = llm.api_key
-    if isinstance(key, str) and "${" in key:
-        resolved = _resolve_env_text(key)
-        # A still-unresolved full reference means "use the provider env var";
-        # for provider-conflict comparison that is equivalent to None.
-        if _ENV_REF.fullmatch(resolved or ""):
-            return None
-        return resolved
-    return llm.resolved_api_key()
-
-
-def _resolved_base_url(llm: LLMConfig) -> Optional[str]:
-    return _resolve_env_text(llm.resolved_base_url())
 
 
 def _check_llm(issues: list[Issue], key: str, llm: LLMConfig, *,
@@ -854,41 +827,9 @@ def validate_config(config: AppConfig, *, effective: bool = False) -> list[Issue
     for index, fallback in enumerate(agent.fallbacks):
         _check_llm(issues, f"agent.fallbacks.{index}", fallback, effective=effective)
 
-    # One adapter is registered per provider.  Profiles sharing a provider
-    # must therefore agree on endpoint / credentials / dialect; request
-    # defaults differing between them are only a warning.
-    entries = [
-        (f"agent.profiles.{name}", profile)
-        for name, profile in agent.profiles.items()
-    ]
-    entries.extend((f"agent.fallbacks.{index}", fallback)
-                   for index, fallback in enumerate(agent.fallbacks))
-    seen: dict[str, tuple[str, LLMConfig]] = {}
-    params = ("timeout", "temperature", "max_tokens", "top_p",
-              "reasoning_effort", "thinking")
-    for entry_key, entry in entries:
-        provider = entry.provider
-        if not provider:
-            continue
-        if provider not in seen:
-            seen[provider] = (entry_key, entry)
-            continue
-        first_key, first = seen[provider]
-        if (_resolved_base_url(first) != _resolved_base_url(entry)
-                or _resolved_api_key(first) != _resolved_api_key(entry)
-                or first.resolved_openai_mode() != entry.resolved_openai_mode()):
-            _issue(issues, entry_key, "E_CONFIG_PROVIDER_CONFLICT",
-                   f"provider {provider!r} is configured differently in "
-                   f"{first_key} and {entry_key}",
-                   hint="use distinct provider names (with base_url) for "
-                        "different endpoints or credentials")
-        if any(getattr(first, name) != getattr(entry, name) for name in params):
-            _issue(issues, entry_key, "E_CONFIG_PROVIDER_PARAMS",
-                   f"provider {provider!r} has different request defaults in "
-                   f"{first_key} and {entry_key}",
-                   severity="warning",
-                   hint="one adapter is registered per provider; use distinct "
-                        "provider names if this difference must be honored")
+    # A provider name is the protocol kind, not a single service: profiles and
+    # fallbacks may share it while using different endpoints, credentials and
+    # request defaults; each entry gets its own adapter (Task 11).
 
     # -- agent.context --------------------------------------------------
     ctx = config.agent.context

@@ -68,7 +68,11 @@ from .context import CompactingContextBuilder, ContextPolicy, PassthroughContext
 from .interrupt import InterruptController
 from .llm.adapters import create_adapter
 from .llm.executor import LLMExecutor
-from .llm.registry import AdapterRegistry
+from .llm.registry import (
+    AdapterRegistry,
+    fallback_adapter_key,
+    profile_adapter_key,
+)
 from .llm.router import LlmRouter
 from .modes.catalog import load_mode_catalog
 from .modes.errors import ModeError, ModeLimit
@@ -445,13 +449,19 @@ class AgentHost:
             wal=store, checkpointer=store, artifacts=artifacts, catalog=store
         )
 
-    def _provider_configs(self, cfg: AppConfig) -> dict:
-        """First LLMConfig per provider (one adapter per provider, §17.3)."""
-        chosen: dict = {}
-        candidates = [*cfg.agent.profiles.values(), *cfg.agent.fallbacks]
-        for llm in candidates:
-            chosen.setdefault(llm.provider, llm)
-        return chosen
+    def _adapter_configs(self, cfg: AppConfig) -> dict:
+        """One LLMConfig per profile/fallback (same provider may repeat).
+
+        A provider name is the protocol kind, not a single service: profiles
+        and fallbacks may point at different endpoints or credentials while
+        sharing it, so each gets its own adapter identity.
+        """
+        configs: dict = {}
+        for name in cfg.agent.profile_names():
+            configs[profile_adapter_key(name)] = cfg.agent.profile(name)
+        for index, llm in enumerate(cfg.agent.fallbacks):
+            configs[fallback_adapter_key(index)] = llm
+        return configs
 
     @staticmethod
     def _secret_fingerprint(value: Optional[str]) -> str:
@@ -468,13 +478,9 @@ class AgentHost:
         to it, so the rebuild signature adds a hash of the resolved key.
         """
         parts: list[str] = []
-        for name in cfg.agent.profile_names():
-            llm = cfg.agent.profile(name)
-            parts.append(profile_digest(name, llm))
-            parts.append("key:" + self._secret_fingerprint(llm.resolved_api_key()))
-        parts.append("fallbacks:")
-        for index, llm in enumerate(cfg.agent.fallbacks):
-            parts.append(profile_digest(f"fallback-{index}", llm))
+        for key, llm in self._adapter_configs(cfg).items():
+            parts.append(key)
+            parts.append(profile_digest(key, llm))
             parts.append("key:" + self._secret_fingerprint(llm.resolved_api_key()))
         return "|".join(parts)
 
@@ -483,35 +489,35 @@ class AgentHost:
 
         Returns True when the registry/router was actually rebuilt.
         """
+        configs = self._adapter_configs(cfg)
         signature = self._llm_adapter_signature(cfg)
         if signature == self._llm_signature:
-            # A provider whose adapter could not be built earlier (missing key
-            # at startup) may become usable later; retry it on session open.
+            # An adapter that could not be built earlier (missing key at
+            # startup) may become usable later; retry it on session open.
             missing = [
-                provider for provider in self._provider_configs(cfg)
-                if not self.llm_registry.has(provider)
+                key for key in configs if not self.llm_registry.has(key)
             ]
             if not missing:
                 return False
 
         registry = AdapterRegistry()
-        seen: set[str] = set()
-        for provider, adapter in self._injected_adapters.items():
-            registry.register(adapter)
-            seen.add(getattr(adapter, "provider", provider))
-
-        for provider, llm in self._provider_configs(cfg).items():
-            if provider in seen:
+        for key, llm in configs.items():
+            injected = self._injected_adapters.get(llm.provider)
+            if injected is not None:
+                registry.register(injected, key=key)
                 continue
             try:
                 adapter = create_adapter(llm)
             except Exception:  # noqa: BLE001 - no key/SDK: history still works
-                continue  # the router filters providers without an adapter
-            registry.register(adapter)
-            seen.add(provider)
+                continue  # the router filters adapters that are unavailable
+            registry.register(adapter, key=key)
 
         for name in cfg.agent.profile_names():
-            chain = [(item.provider, item.model) for item in cfg.agent.route_chain(name)]
+            chain = [(profile_adapter_key(name), cfg.agent.profile(name).model)]
+            chain.extend(
+                (fallback_adapter_key(index), fallback.model)
+                for index, fallback in enumerate(cfg.agent.fallbacks)
+            )
             registry.alias(name, chain)
 
         router = LlmRouter(registry, breaker=self.router.breaker)
@@ -574,7 +580,7 @@ class AgentHost:
             except ConfigError:
                 self._pending_llm_reapply.discard(session_id)
                 continue
-            if not self.llm_registry.has(llm.provider):
+            if not self.llm_registry.has(profile_adapter_key(profile)):
                 continue
             digest = profile_digest(profile, llm)
             if handle.profile == profile and handle.config_digest == digest:
@@ -603,7 +609,7 @@ class AgentHost:
                 except ConfigError:
                     self._pending_llm_reapply.discard(session_id)
                     continue
-                if not self.llm_registry.has(llm.provider):
+                if not self.llm_registry.has(profile_adapter_key(profile)):
                     continue
                 digest = profile_digest(profile, llm)
                 if handle.profile == profile and handle.config_digest == digest:
@@ -1710,7 +1716,9 @@ class AgentHost:
             await self.storage.catalog.upsert_session(info)
 
         await handle.agent.rebind(model=profile, commit=commit)
-        self.router.transplant(session_id, llm.provider, llm.model)
+        self.router.transplant(
+            session_id, profile_adapter_key(profile), llm.model,
+        )
         handle.profile = profile
         handle.config_digest = digest
         handle.agent.state.config_digest = digest
@@ -1782,7 +1790,7 @@ class AgentHost:
                 str(exc), key="profile", code=E_PROFILE_NOT_FOUND,
                 hint=exc.hint,
             ) from exc
-        if not self.llm_registry.has(llm.provider):
+        if not self.llm_registry.has(profile_adapter_key(profile)):
             raise ConfigError(
                 f"provider {llm.provider!r} for profile {profile!r} is not "
                 "available (missing API key or SDK)",
