@@ -24,7 +24,7 @@ import json
 import time
 import uuid
 from dataclasses import fields
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.meta import (
     FILE_ONLY_KEYS,
@@ -1567,12 +1567,20 @@ class GatewayServer:
         values: Mapping[str, Any],
         *,
         creating: bool,
+        provider_pool: Sequence[Mapping[str, Any]] = (),
     ) -> dict:
         """Merge a partial LLM values dict over the raw file values (§5.3).
 
         Omitting a field keeps the stored value (or ``None`` for a new
         profile); a literal ``null`` clears it.  A new profile must set
         ``provider`` and ``model``.
+
+        A new entry — or one whose provider changed — inherits the
+        provider-level connection fields (``api_key`` / ``base_url`` /
+        ``openai_mode``) from an existing entry for the same provider unless
+        the caller set them explicitly.  One adapter is registered per
+        provider, so those fields are provider-level; a partial create must not
+        look like a credential conflict.
         """
         unknown = sorted(set(values) - _LLM_FIELDS)
         if unknown:
@@ -1584,6 +1592,24 @@ class GatewayServer:
             )
         merged = dict(existing)
         merged.update(dict(values))
+        provider = merged.get("provider")
+        provider_changed = (
+            isinstance(existing.get("provider"), str)
+            and existing.get("provider") != provider
+        )
+        if provider and (creating or provider_changed):
+            same = next(
+                (
+                    entry for entry in provider_pool
+                    if isinstance(entry, Mapping)
+                    and entry.get("provider") == provider
+                ),
+                None,
+            )
+            for field in ("api_key", "base_url", "openai_mode"):
+                if field in values:
+                    continue
+                merged[field] = None if same is None else same.get(field)
         if creating and (not merged.get("provider") or not merged.get("model")):
             raise GatewayError(
                 E_CONFIG_PROFILE_INCOMPLETE,
@@ -1665,11 +1691,14 @@ class GatewayServer:
             self._config_expected_revision(service, expected)
             file_config = self._config_file_config(service)
             self._config_composite_readonly(service, "agent.profiles")
-            profiles = app_to_dict(file_config)["agent"]["profiles"]
+            raw_agent = app_to_dict(file_config)["agent"]
+            profiles = raw_agent["profiles"]
+            fallbacks = raw_agent["fallbacks"]
             creating = name not in profiles
             self._config_reserved_profile_name(name)
             merged = self._merge_llm_values(
                 profiles.get(name, {}), values, creating=creating,
+                provider_pool=(*profiles.values(), *fallbacks),
             )
             profiles[name] = merged
             change_set = service.update(
@@ -1818,15 +1847,21 @@ class GatewayServer:
             self._config_expected_revision(service, expected)
             self._config_composite_readonly(service, "agent.fallbacks")
             file_config = self._config_file_config(service)
-            fallbacks = app_to_dict(file_config)["agent"]["fallbacks"]
+            raw_agent = app_to_dict(file_config)["agent"]
+            profiles = raw_agent["profiles"]
+            fallbacks = raw_agent["fallbacks"]
+            provider_pool = (*profiles.values(), *fallbacks)
             if index is None:
                 fallbacks.append(
-                    self._merge_llm_values({}, values, creating=True)
+                    self._merge_llm_values(
+                        {}, values, creating=True, provider_pool=provider_pool,
+                    )
                 )
             else:
                 self._config_fallback_bounds(len(fallbacks), index)
                 fallbacks[index] = self._merge_llm_values(
                     fallbacks[index], values, creating=False,
+                    provider_pool=provider_pool,
                 )
             change_set = service.update(
                 {"agent.fallbacks": fallbacks}, expected_revision=expected,
