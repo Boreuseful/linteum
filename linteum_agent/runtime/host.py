@@ -343,6 +343,11 @@ class AgentHost:
         self.cancel_registry = CancelRegistry()
         self._injected_adapters = dict(adapters or {})
         self._llm_signature: Optional[str] = None
+        #: Sessions whose config-driven LLM update waits for the in-flight
+        #: round; retried on their next ``agent.completed``.
+        self._pending_llm_reapply: set[str] = set()
+        self._llm_reconcile_inflight: set[str] = set()
+        self._llm_unsub = None
         self.llm_registry = AdapterRegistry()
         self.router = LlmRouter(self.llm_registry)
         self._ensure_llm_routing(cfg)
@@ -448,16 +453,37 @@ class AgentHost:
             chosen.setdefault(llm.provider, llm)
         return chosen
 
-    def _ensure_llm_routing(self, cfg: AppConfig) -> None:
-        """(Re)build adapters and one alias per profile; keep session pins."""
-        signature = "|".join(
-            profile_digest(name, cfg.agent.profile(name))
-            for name in cfg.agent.profile_names()
-        )
-        signature += "|fallbacks:" + "|".join(
-            profile_digest(f"fallback-{index}", llm)
-            for index, llm in enumerate(cfg.agent.fallbacks)
-        )
+    @staticmethod
+    def _secret_fingerprint(value: Optional[str]) -> str:
+        """Hash a resolved secret for the internal adapter signature."""
+        if not value:
+            return "-"
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    def _llm_adapter_signature(self, cfg: AppConfig) -> str:
+        """Signature of everything an adapter is built from (secrets included).
+
+        ``profile_digest`` deliberately excludes secrets so key rotation is not
+        a session configuration change; adapter construction still has to react
+        to it, so the rebuild signature adds a hash of the resolved key.
+        """
+        parts: list[str] = []
+        for name in cfg.agent.profile_names():
+            llm = cfg.agent.profile(name)
+            parts.append(profile_digest(name, llm))
+            parts.append("key:" + self._secret_fingerprint(llm.resolved_api_key()))
+        parts.append("fallbacks:")
+        for index, llm in enumerate(cfg.agent.fallbacks):
+            parts.append(profile_digest(f"fallback-{index}", llm))
+            parts.append("key:" + self._secret_fingerprint(llm.resolved_api_key()))
+        return "|".join(parts)
+
+    def _ensure_llm_routing(self, cfg: AppConfig) -> bool:
+        """(Re)build adapters and one alias per profile; keep session pins.
+
+        Returns True when the registry/router was actually rebuilt.
+        """
+        signature = self._llm_adapter_signature(cfg)
         if signature == self._llm_signature:
             # A provider whose adapter could not be built earlier (missing key
             # at startup) may become usable later; retry it on session open.
@@ -466,7 +492,7 @@ class AgentHost:
                 if not self.llm_registry.has(provider)
             ]
             if not missing:
-                return
+                return False
 
         registry = AdapterRegistry()
         seen: set[str] = set()
@@ -495,6 +521,143 @@ class AgentHost:
         if getattr(self, "executor", None) is not None:
             self.executor.router = router
         self._llm_signature = signature
+        return True
+
+    @staticmethod
+    def _config_target_profile(
+        handle: SessionHandle, info: SessionInfo, cfg: AppConfig,
+    ) -> tuple[str, bool]:
+        """Resolve a session's live target after a config change.
+
+        Explicit sessions keep their chosen profile name; implicit sessions
+        follow the current ``agent.default_profile``.
+        """
+        if session_profile_explicit(info.metadata):
+            profile = handle.profile or info.metadata.get("profile")
+            if isinstance(profile, str) and profile:
+                return profile, True
+        return cfg.agent.default_profile, False
+
+    def _session_idle(self, session_id: str, handle: SessionHandle) -> bool:
+        state = handle.agent.state
+        return (
+            state.phase == phases.IDLE
+            and not state.pending
+            and state.pending_compaction is None
+            and not state.interrupt_pending
+            and not self.approvals.pending_ids(session_id)
+        )
+
+    async def apply_llm_config(self) -> bool:
+        """Hot-apply the effective LLM config without restarting the host.
+
+        Rebuilds provider adapters/aliases (credentials included), then
+        re-resolves every idle root session: implicit sessions follow the
+        current default, explicit sessions keep their profile name but adopt
+        its current content.  Busy sessions keep their pin for the in-flight
+        round and are retried after the next ``agent.completed``.
+        """
+        if self._closed:
+            return False
+        cfg = self._current_config()
+        changed = self._ensure_llm_routing(cfg)
+        for session_id, handle in list(self._handles.items()):
+            if handle.kind != "root":
+                continue
+            info = await self.service.get_session(session_id)
+            if info is None:
+                self._pending_llm_reapply.discard(session_id)
+                continue
+            profile, explicit = self._config_target_profile(handle, info, cfg)
+            try:
+                llm = cfg.agent.profile(profile)
+            except ConfigError:
+                self._pending_llm_reapply.discard(session_id)
+                continue
+            if not self.llm_registry.has(llm.provider):
+                continue
+            digest = profile_digest(profile, llm)
+            if handle.profile == profile and handle.config_digest == digest:
+                self._pending_llm_reapply.discard(session_id)
+                continue
+            if not self._session_idle(session_id, handle):
+                self._pending_llm_reapply.add(session_id)
+                continue
+            lock = self._mode_locks.setdefault(session_id, asyncio.Lock())
+            async with lock:
+                handle = self._handles.get(session_id)
+                if handle is None:
+                    self._pending_llm_reapply.discard(session_id)
+                    continue
+                # Re-resolve under the lock: a concurrent switch or another
+                # config write may have moved the target while we queued.
+                cfg = self._current_config()
+                self._ensure_llm_routing(cfg)
+                info = await self.service.get_session(session_id)
+                if info is None:
+                    self._pending_llm_reapply.discard(session_id)
+                    continue
+                profile, explicit = self._config_target_profile(handle, info, cfg)
+                try:
+                    llm = cfg.agent.profile(profile)
+                except ConfigError:
+                    self._pending_llm_reapply.discard(session_id)
+                    continue
+                if not self.llm_registry.has(llm.provider):
+                    continue
+                digest = profile_digest(profile, llm)
+                if handle.profile == profile and handle.config_digest == digest:
+                    self._pending_llm_reapply.discard(session_id)
+                    continue
+                if not self._session_idle(session_id, handle):
+                    self._pending_llm_reapply.add(session_id)
+                    continue
+                try:
+                    await self._replace_session_profile(
+                        session_id, handle, profile=profile,
+                        explicit=explicit, llm=llm, digest=digest,
+                    )
+                except (AgentBusy, SessionNotFound):
+                    self._pending_llm_reapply.add(session_id)
+                else:
+                    self._pending_llm_reapply.discard(session_id)
+                    changed = True
+        return changed
+
+    def _on_any_event(self, event: Event) -> None:
+        """Retry deferred LLM updates when a session completes its round."""
+        if getattr(event, "type", None) != "agent.completed":
+            return
+        session_id = getattr(event, "session_id", None)
+        if not session_id or session_id not in self._pending_llm_reapply:
+            return
+        if session_id in self._llm_reconcile_inflight:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._llm_reconcile_inflight.add(session_id)
+
+        async def reconcile() -> None:
+            try:
+                await self.apply_llm_config()
+            except Exception as exc:  # noqa: BLE001 - observer must not raise
+                with contextlib.suppress(Exception):
+                    self._log({
+                        "kind": "profile",
+                        "level": "warning",
+                        "msg": f"deferred LLM config apply failed: {exc}",
+                        "ts": time.time(),
+                        "session_id": session_id,
+                    })
+            finally:
+                self._llm_reconcile_inflight.discard(session_id)
+
+        try:
+            loop.create_task(reconcile())
+        except RuntimeError:
+            self._llm_reconcile_inflight.discard(session_id)
 
     @staticmethod
     def _context_settings(
@@ -1234,6 +1397,8 @@ class AgentHost:
     # -- lifecycle ----------------------------------------------------------
     async def start(self) -> "AgentHost":
         """Start the bus dispatch loop, plugins and the lease heartbeat (idempotent)."""
+        if self._llm_unsub is None:
+            self._llm_unsub = self.bus.on_any(self._on_any_event)
         if self._bus_task is None:
             self._bus_task = asyncio.create_task(self.bus.run())
         if not self._started:
@@ -1282,6 +1447,11 @@ class AgentHost:
         if self._closed:
             return
         self._closed = True
+        if self._llm_unsub is not None:
+            self._llm_unsub()
+            self._llm_unsub = None
+        self._pending_llm_reapply.clear()
+        self._llm_reconcile_inflight.clear()
         heartbeat, self._heartbeat_task = self._heartbeat_task, None
         if heartbeat is not None:
             heartbeat.cancel()
@@ -1512,6 +1682,77 @@ class AgentHost:
         )
         return await self.open_session(options, profile=profile)
 
+    async def _replace_session_profile(
+        self,
+        session_id: str,
+        handle: SessionHandle,
+        *,
+        profile: str,
+        explicit: bool,
+        llm,
+        digest: str,
+        trace_id: Optional[str] = None,
+    ) -> None:
+        """Rewrite one idle session's profile surface; caller holds the lock."""
+        previous = handle.profile
+        previous_digest = handle.config_digest
+        info = await self.service.get_session(session_id)
+        if info is None:
+            raise SessionNotFound(session_id)
+        info = replace(info, metadata={
+            **info.metadata,
+            "profile": profile,
+            "profile_explicit": explicit,
+            "config_digest": digest,
+        })
+
+        async def commit() -> None:
+            await self.storage.catalog.upsert_session(info)
+
+        await handle.agent.rebind(model=profile, commit=commit)
+        self.router.transplant(session_id, llm.provider, llm.model)
+        handle.profile = profile
+        handle.config_digest = digest
+        handle.agent.state.config_digest = digest
+        try:
+            # Persist the digest immediately: a resume restores the last
+            # checkpoint, and a stale one would warn "config_digest
+            # differs" forever even though the metadata is current.
+            self.storage.checkpointer.maybe_snapshot(
+                handle.agent.state, force=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - observability only
+            self._log({
+                "kind": "profile",
+                "level": "warning",
+                "msg": f"profile switch checkpoint failed: {exc}",
+                "ts": time.time(),
+                "session_id": session_id,
+            })
+
+        try:
+            await self.bus.publish(Event.create(
+                "system.profile.changed",
+                {
+                    "from": previous,
+                    "to": profile,
+                    "from_digest": previous_digest,
+                    "to_digest": digest,
+                    "provider": llm.provider,
+                    "model": llm.model,
+                },
+                session_id=session_id,
+                trace_id=trace_id,
+            ))
+        except Exception as exc:  # noqa: BLE001 - observability only
+            self._log({
+                "kind": "profile",
+                "level": "warning",
+                "msg": f"system.profile.changed publish failed: {exc}",
+                "ts": time.time(),
+                "session_id": session_id,
+            })
+
     async def switch_session_profile(
         self, session_id: str, profile: str, *,
         trace_id: Optional[str] = None,
@@ -1561,14 +1802,8 @@ class AgentHost:
             previous_digest = handle.config_digest
             if previous == profile and previous_digest == digest:
                 return handle
-            state = handle.agent.state
-            if (
-                state.phase != phases.IDLE
-                or state.pending
-                or state.pending_compaction is not None
-                or state.interrupt_pending
-                or self.approvals.pending_ids(session_id)
-            ):
+            if not self._session_idle(session_id, handle):
+                state = handle.agent.state
                 raise ConfigError(
                     f"session is busy (phase={state.phase!r}); wait for the "
                     "round to finish or interrupt it",
@@ -1576,68 +1811,15 @@ class AgentHost:
                     hint="retry after the current round completes",
                 )
 
-            info = await self.service.get_session(session_id)
-            if info is None:
-                raise SessionNotFound(session_id)
-            info = replace(info, metadata={
-                **info.metadata,
-                "profile": profile,
-                "profile_explicit": True,
-                "config_digest": digest,
-            })
-
-            async def commit() -> None:
-                await self.storage.catalog.upsert_session(info)
-
             try:
-                await handle.agent.rebind(model=profile, commit=commit)
+                await self._replace_session_profile(
+                    session_id, handle, profile=profile, explicit=True,
+                    llm=llm, digest=digest, trace_id=trace_id,
+                )
             except AgentBusy as exc:
                 raise ConfigError(
                     str(exc), key="profile", code=E_PROFILE_BUSY,
                 ) from exc
-
-            self.router.transplant(session_id, llm.provider, llm.model)
-            handle.profile = profile
-            handle.config_digest = digest
-            handle.agent.state.config_digest = digest
-            try:
-                # Persist the digest immediately: a resume restores the last
-                # checkpoint, and a stale one would warn "config_digest
-                # differs" forever even though the metadata is current.
-                self.storage.checkpointer.maybe_snapshot(
-                    handle.agent.state, force=True,
-                )
-            except Exception as exc:  # noqa: BLE001 - observability only
-                self._log({
-                    "kind": "profile",
-                    "level": "warning",
-                    "msg": f"profile switch checkpoint failed: {exc}",
-                    "ts": time.time(),
-                    "session_id": session_id,
-                })
-
-            try:
-                await self.bus.publish(Event.create(
-                    "system.profile.changed",
-                    {
-                        "from": previous,
-                        "to": profile,
-                        "from_digest": previous_digest,
-                        "to_digest": digest,
-                        "provider": llm.provider,
-                        "model": llm.model,
-                    },
-                    session_id=session_id,
-                    trace_id=trace_id,
-                ))
-            except Exception as exc:  # noqa: BLE001 - observability only
-                self._log({
-                    "kind": "profile",
-                    "level": "warning",
-                    "msg": f"system.profile.changed publish failed: {exc}",
-                    "ts": time.time(),
-                    "session_id": session_id,
-                })
             return handle
 
     async def _acquire_lease(self, session_id: str):
@@ -2002,6 +2184,8 @@ class AgentHost:
         handle = self._handles.pop(session_id, None)
         if handle is not None:
             handle.agent.close()
+        self._pending_llm_reapply.discard(session_id)
+        self._llm_reconcile_inflight.discard(session_id)
         self._workspace_by_session.pop(session_id, None)
         self._skill_catalogs.pop(session_id, None)
         self._active_skill_catalogs.pop(session_id, None)

@@ -1129,6 +1129,30 @@ class GatewayServer:
             for prefix in FILE_ONLY_KEYS
         )
 
+    @staticmethod
+    def _is_llm_config_key(key: str) -> bool:
+        """True for the config keys the LLM routing/adapters are built from."""
+        return (
+            key == "agent.default_profile"
+            or key == "agent.profiles"
+            or key.startswith("agent.profiles.")
+            or key == "agent.fallbacks"
+            or key.startswith("agent.fallbacks.")
+        )
+
+    def _schedule_llm_config_apply(self) -> None:
+        """Event-loop thread: hot-apply LLM config without a restart."""
+        try:
+            asyncio.get_running_loop().create_task(self._apply_llm_config())
+        except RuntimeError:
+            pass
+
+    async def _apply_llm_config(self) -> None:
+        try:
+            await self.host.apply_llm_config()
+        except Exception:  # noqa: BLE001 - live apply must not break the write
+            logger.warning("live LLM config apply failed", exc_info=True)
+
     def _on_config_change(self, change_set: ChangeSet) -> None:
         """Config listener (write thread): live-apply, then marshal a push."""
         if not change_set.changes:
@@ -1141,6 +1165,11 @@ class GatewayServer:
                 self.host.apply_live_config()
             except Exception:  # noqa: BLE001 - live apply must not break the write
                 logger.warning("live config apply failed", exc_info=True)
+        if any(self._is_llm_config_key(change.key) for change in change_set.changes):
+            try:
+                loop.call_soon_threadsafe(self._schedule_llm_config_apply)
+            except RuntimeError:
+                pass
         keys = [
             {"key": change.key, "scope": runtime_scope(change.key)}
             for change in change_set.changes
