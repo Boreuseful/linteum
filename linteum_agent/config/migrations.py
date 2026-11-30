@@ -98,9 +98,6 @@ def migrate_config(raw: Mapping[str, Any]) -> tuple[dict, bool]:
         profiles["default"] = llm
         agent.pop("llm", None)
 
-    default_name = agent.get("default_profile", "default")
-    if not isinstance(default_name, str) or not default_name:
-        default_name = "default"
     if llm is None and "default" not in profiles:
         # Preserve v1's in-memory default: an absent agent.llm still resolved
         # to the built-in provider/model, and v1 always synthesized a

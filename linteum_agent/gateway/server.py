@@ -122,8 +122,6 @@ _CONFIG_SAFE_MESSAGES = {
     "E_CONFIG_CONFLICT": "configuration changed since it was read",
     "E_CONFIG_PARSE": "configuration file is not valid YAML",
     "E_CONFIG_IO": "configuration file is not readable",
-    "E_CONFIG_PROVIDER_CONFLICT": "provider settings conflict with another profile",
-    "E_CONFIG_PROVIDER_PARAMS": "provider request defaults differ between profiles",
     "E_CONFIG_PROFILE_NOT_FOUND": "configured profile does not exist",
     "E_CONFIG_FORCE_BACKGROUND_ALLOW": "force_background requires agent.background.allow",
     "E_CONFIG_PROFILE_IN_USE": "profile is still referenced",
