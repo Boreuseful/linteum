@@ -372,7 +372,12 @@ profile 与 fallback 可以共享同一 provider，但使用不同的端点、�
 - 仍包含 `agent.llm` 的版本 2 文件会被拒绝并报 `E_CONFIG_LEGACY`：请把该块
   移到 `agent.profiles.<name>`，并让 `agent.default_profile` 指向它。
 - 回滚：旧版本代码无法读取版本 2 的文件。降级前请恢复最近的
-  `config.yaml.bak.<timestamp>`（未改动的版本 1 文件），然后重启。
+  `config.yaml.bak.<timestamp>`（未改动的版本 1 文件），然后重启。升级后的
+  配置修改会丢失；若会话固定了备份中不存在的 profile，需先重新创建该 profile
+  才能恢复会话。
+- 客户端应与网关一起升级。仍依赖 v1 `agent.llm` schema 的客户端无法显示新的
+  profile 列表；旧客户端也会忽略 `session.profile` feature、
+  `session.profile.set` 命令和 snapshot 的 `profile` 字段。
 
 常用配置命令：
 

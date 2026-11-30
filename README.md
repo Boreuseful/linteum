@@ -406,7 +406,13 @@ Version 2 makes `agent.profiles` the only LLM configuration surface:
   `agent.default_profile` at it.
 - Rollback: older code cannot read a version-2 file. Before downgrading,
   restore the nearest `config.yaml.bak.<timestamp>` (the untouched
-  version-1 file) and restart.
+  version-1 file) and restart. Configuration edits made after the upgrade are
+  lost, and a session that pins a profile created after the backup may not
+  resume until that profile is recreated.
+- Upgrade clients together with the gateway. A client that still expects the
+  v1 `agent.llm` schema cannot render the new catalogue; older clients also
+  ignore the `session.profile` feature, the `session.profile.set` command, and
+  the snapshot's `profile` field.
 
 Useful config commands:
 
