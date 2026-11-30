@@ -104,8 +104,6 @@ function profileErrorText(strings: Strings, error: ErrorInfo | null): string | n
       return strings.settings.profileIncomplete;
     case "E_CONFIG_PROFILE_RESERVED":
       return strings.settings.profileReserved;
-    case "E_CONFIG_PROVIDER_CONFLICT":
-      return strings.settings.profileProviderConflict;
     case "E_CONFIG_PROFILE_NOT_FOUND":
       return strings.settings.profileNotFound;
     default:

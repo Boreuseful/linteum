@@ -18,7 +18,6 @@ function activeSession(): ActiveSessionState {
     phase: "idle",
     round: 0,
     busy: false,
-    pending: [],
     streaming: null,
     usage: {},
     boundModel: null,
@@ -1974,6 +1973,7 @@ describe("reducer", () => {
     expect(result.state.active?.profile).toBe("slow");
     expect(result.state.active?.info?.metadata?.profile).toBe("slow");
     expect(result.state.active?.info?.metadata?.profile_explicit).toBe(true);
+    expect(result.state.active?.boundModel).toBe("anthropic/claude-sonnet");
   });
 
   it("takes the profile from a snapshot over the cached metadata", () => {

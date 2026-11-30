@@ -170,17 +170,27 @@ describe("ModelPicker", () => {
 
   it("disables every profile while the session is paused", () => {
     openSession("sess-paused", { profile: "alpha" });
+    hydrate("sess-paused");
     store.dispatch({ type: "gateway/frame", frame: phaseFrame("sess-paused", "paused") });
     const html = renderToStaticMarkup(<ModelPicker onClose={() => undefined} />);
     expect(disabledCount(html)).toBe(2);
-    expect(html).toContain(en.overlays.profileBusyHint);
+    expect(html).toContain(en.overlays.profilePausedHint);
+    expect(html).not.toContain(en.overlays.profileBusyHint);
   });
 
   it("disables every profile while an approval is pending", () => {
     openSession("sess-approval", { profile: "alpha" });
+    hydrate("sess-approval");
     store.dispatch({ type: "gateway/frame", frame: approvalFrame("sess-approval") });
     const html = renderToStaticMarkup(<ModelPicker onClose={() => undefined} />);
     expect(disabledCount(html)).toBe(2);
+  });
+
+  it("shows loading instead of the empty state until the catalogue arrives", () => {
+    loadConfig({});
+    const html = renderToStaticMarkup(<ModelPicker onClose={() => undefined} />);
+    expect(html).toContain(en.sidebar.loading);
+    expect(html).not.toContain(en.overlays.noProfiles);
   });
 
   it("disables every profile while disconnected", () => {

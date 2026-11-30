@@ -18,7 +18,6 @@ export function initialActiveSession(
     phase: "idle",
     round: 0,
     busy: false,
-    pending: [],
     streaming: null,
     usage: {},
     boundModel: null,
@@ -75,7 +74,6 @@ export function applySnapshot(
     phase: snapshot.phase,
     round: snapshot.round,
     busy: snapshot.busy,
-    pending: [...snapshot.pending],
     streaming: snapshot.streaming
       ? {
           requestId: snapshot.streaming.requestId,

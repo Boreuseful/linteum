@@ -559,7 +559,17 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
             metadata: { ...(next.info.metadata ?? {}), profile: frame.to },
           }
         : null;
-      next = { ...next, profile: frame.to, info };
+      next = {
+        ...next,
+        profile: frame.to,
+        // The switch result already knows the provider/model; show it now
+        // instead of waiting for the next assistant message.
+        boundModel:
+          frame.provider && frame.model
+            ? `${frame.provider}/${frame.model}`
+            : next.boundModel,
+        info,
+      };
       break;
     }
 

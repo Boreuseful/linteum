@@ -32,12 +32,28 @@ export function ModelPicker({ onClose }: { onClose: () => void }) {
   const busy =
     active !== null &&
     (active.phase !== "idle" || active.busy || active.approvals.length > 0);
+  const paused = active !== null && active.phase === "paused";
   const offline = connection.status !== "ready";
   const disabled = active === null || busy || offline || active.hydrating;
+  // The catalogue lives in `agent.profiles`.  Until the scoped read lands the
+  // fields map has no such entry, and rendering the empty state then would
+  // flash "no profiles configured" before the list arrives.
+  const awaitingProfiles =
+    connection.status === "ready" &&
+    !configuration.error &&
+    configuration.fields["agent.profiles"] === undefined;
+  const loading = configuration.loading || awaitingProfiles;
+  const hint = offline
+    ? strings.overlays.profileOfflineHint
+    : paused
+      ? strings.overlays.profilePausedHint
+      : busy
+        ? strings.overlays.profileBusyHint
+        : null;
 
-  // The catalogue lives in the `agent.profiles` section, which is also where a
-  // scoped read receives `agent.default_profile`. Fetch it on open when the
-  // settings page (or the New Session dialog) has not done so yet.
+  // Fetch the catalogue on open when the settings page (or the New Session
+  // dialog) has not done so yet.  A missing `agent.default_profile` also
+  // counts: it is part of the same scoped read.
   useEffect(() => {
     if (connection.status === "ready" && needsProfileFields(configuration)) {
       controller.refreshConfig(["agent.profiles"]);
@@ -46,8 +62,8 @@ export function ModelPicker({ onClose }: { onClose: () => void }) {
 
   return (
     <Dialog title={strings.overlays.modelPickerTitle} onClose={onClose}>
-      {configuration.loading ? <PanelLoading label={strings.sidebar.loading} /> : null}
-      {!configuration.loading && names.length === 0 ? (
+      {loading ? <PanelLoading label={strings.sidebar.loading} /> : null}
+      {!loading && names.length === 0 ? (
         <div className="palette-empty">{strings.overlays.noProfiles}</div>
       ) : null}
       <div className="profile-list">
@@ -85,11 +101,7 @@ export function ModelPicker({ onClose }: { onClose: () => void }) {
           );
         })}
       </div>
-      {busy || offline ? (
-        <div className="form-hint">
-          {busy ? strings.overlays.profileBusyHint : strings.overlays.profileOfflineHint}
-        </div>
-      ) : null}
+      {hint ? <div className="form-hint">{hint}</div> : null}
       <div>
         <button
           className="btn btn-sm"

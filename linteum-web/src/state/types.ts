@@ -225,7 +225,6 @@ export interface ActiveSessionState {
   phase: string;
   round: number;
   busy: boolean;
-  pending: string[];
   streaming: StreamingState | null;
   usage: Usage;
   boundModel: string | null;
