@@ -1605,10 +1605,16 @@ class AgentHost:
                 ) from exc
             digest = profile_digest(chosen, llm)
             stored_digest = info.metadata.get("config_digest")
-            profile_changed = (
-                info.metadata.get("profile") != chosen
-                or persisted_explicit is not explicit_flag
-            )
+            previous_profile = persisted
+            if previous_profile is not None:
+                previous_profile = str(previous_profile)
+            # Upgrading a legacy session's missing ``profile_explicit`` flag is
+            # bookkeeping, not a profile change: only the alias decides whether
+            # a contents-change warning is meaningful.  Keeping the two
+            # separate is what restores that warning for legacy explicit
+            # sessions on their first resume.
+            profile_changed = persisted != chosen
+            explicit_upgraded = persisted_explicit is not explicit_flag
             if stored_digest and stored_digest != digest and not profile_changed:
                 # Same pin, different contents.  Only then is a warning true:
                 # an implicit session following a moved default neither keeps
@@ -1625,7 +1631,7 @@ class AgentHost:
                         f"created ({stored_digest} -> {digest}); the session "
                         "follows the updated default"
                     )
-            if profile_changed or stored_digest != digest:
+            if profile_changed or explicit_upgraded or stored_digest != digest:
                 # Metadata records what this activation actually resolved
                 # (the pin and the contents behind it), so the next resume
                 # starts from a consistent digest.
@@ -1648,9 +1654,26 @@ class AgentHost:
                     key="mode",
                     code="E_MODE_IMMUTABLE",
                 )
-            return await self._activate(
+            handle = await self._activate(
                 info, chosen, cfg, digest, tuple(warnings), mode=options.mode,
             )
+            if previous_profile != chosen or stored_digest != digest:
+                # The resume may have changed the binding without a switch
+                # command: an explicit override on an existing id, a moved
+                # default for an implicit session, or edited profile contents.
+                # Replay-based clients only see ``system.profile.changed``, so
+                # record it or they would keep the older WAL value (M5).
+                await self._publish_profile_changed(
+                    session_id,
+                    previous=previous_profile,
+                    profile=chosen,
+                    previous_digest=(
+                        stored_digest if isinstance(stored_digest, str) else None
+                    ),
+                    digest=digest,
+                    llm=llm,
+                )
+            return handle
 
     async def ensure_session(
         self, session_id: str, *, profile: Optional[str] = None
@@ -1738,6 +1761,33 @@ class AgentHost:
                 "session_id": session_id,
             })
 
+        await self._publish_profile_changed(
+            session_id,
+            previous=previous,
+            profile=profile,
+            previous_digest=previous_digest,
+            digest=digest,
+            llm=llm,
+            trace_id=trace_id,
+        )
+
+    async def _publish_profile_changed(
+        self,
+        session_id: str,
+        *,
+        previous: Optional[str],
+        profile: str,
+        previous_digest: Optional[str],
+        digest: str,
+        llm,
+        trace_id: Optional[str] = None,
+    ) -> None:
+        """Record a binding change in the session log; failure is not fatal.
+
+        Replay-based clients derive ``profile`` from this event, so any path
+        that rewrites the binding (an explicit switch, a hot apply, or a
+        resume override) must go through here.
+        """
         try:
             await self.bus.publish(Event.create(
                 "system.profile.changed",
