@@ -1550,7 +1550,7 @@ def _setup(service: ConfigService, args) -> int:
     store = service.store
     exists = store.exists()
     current = store.load(create=False) if exists else default_config()
-    llm = current.agent.llm
+    llm = current.agent.profile()
     tty = sys.stdin.isatty()
 
     if exists and not args.force:
@@ -1619,7 +1619,11 @@ def _setup(service: ConfigService, args) -> int:
         api_key=new_key,
         base_url=base_url,
     )
-    config = replace(current, agent=replace(current.agent, llm=new_llm))
+    profiles = dict(current.agent.profiles)
+    profiles[current.agent.default_profile] = new_llm
+    config = replace(
+        current, agent=replace(current.agent, profiles=profiles),
+    )
     store.save(config)
     effective = service.effective(strict=False)
 

@@ -237,11 +237,12 @@ pub async fn run_loop<T: TerminalOps>(
     app.state.new_session.workspace_cursor = app.state.new_session.workspace.len();
     app.state.picker_workspace = workspace_text.clone();
     app.state.workspace_root = workspace_text;
-    app.state.new_session.profile = config
-        .profile
-        .clone()
-        .or_else(|| config.python.default_profile.clone())
-        .unwrap_or_else(|| "default".to_owned());
+    // An empty profile means "follow agent.default_profile"; the gateway
+    // resolves it, so never send a literal fallback name.  Only the
+    // explicit --profile CLI flag pre-fills the field: pre-filling
+    // agent.default_profile would mark every TUI-created session explicit
+    // and stop it following a changed default after restart.
+    app.state.new_session.profile = config.profile.clone().unwrap_or_default();
     app.state.new_session.mode = config.default_mode.clone().unwrap_or_default();
     for warning in &config.warnings {
         app.state.activity.push("config", warning.clone());

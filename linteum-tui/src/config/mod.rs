@@ -20,7 +20,6 @@ pub struct PythonDefaults {
     pub theme: Option<ThemeChoice>,
     pub show_reasoning: Option<bool>,
     pub language: Option<String>,
-    pub default_profile: Option<String>,
 }
 
 impl Default for PythonDefaults {
@@ -31,7 +30,6 @@ impl Default for PythonDefaults {
             theme: None,
             show_reasoning: None,
             language: None,
-            default_profile: None,
         }
     }
 }

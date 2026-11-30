@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  PROFILE_FIELDS,
+  RESERVED_PROFILE_NAMES,
   collectConfigChanges,
   collectFallbackChanges,
   collectProfileChanges,
@@ -20,15 +20,26 @@ import {
 } from "../src/state/configuration";
 import type { ConfigFieldSpec, ConfigFieldValue } from "../src/protocol/commands";
 
+function fieldsWith(
+  values: Record<string, unknown>,
+): Record<string, ConfigFieldValue> {
+  return Object.fromEntries(
+    Object.entries(values).map(([key, value]) => [
+      key,
+      { value, source: "file", secret: false, set: true, masked: null },
+    ]),
+  );
+}
+
 const fields: Record<string, ConfigFieldValue> = {
-  "agent.llm.model": {
+  "agent.profiles.default.model": {
     value: "gpt-4o-mini",
     source: "default",
     secret: false,
     set: true,
     masked: null,
   },
-  "agent.llm.api_key": {
+  "agent.profiles.default.api_key": {
     value: null,
     source: "file",
     secret: true,
@@ -41,37 +52,43 @@ describe("configuration draft diff", () => {
   it("keeps only dirty non-secret fields", () => {
     expect(
       collectConfigChanges(
-        { "agent.llm.model": "deepseek-chat", "agent.llm.provider": "openai" },
+        {
+          "agent.profiles.default.model": "deepseek-chat",
+          "agent.profiles.default.provider": "openai",
+        },
         fields,
         {},
       ),
-    ).toEqual({ "agent.llm.model": "deepseek-chat" });
+    ).toEqual({ "agent.profiles.default.model": "deepseek-chat" });
   });
 
   it("omits unchanged and empty secret edits", () => {
     const secrets: Record<string, SecretEdit> = {
-      "agent.llm.api_key": { mode: "unchanged" },
+      "agent.profiles.default.api_key": { mode: "unchanged" },
     };
     expect(collectConfigChanges({}, fields, secrets)).toEqual({});
   });
 
   it("sends replace and clear secret edits", () => {
     const secrets: Record<string, SecretEdit> = {
-      "agent.llm.api_key": { mode: "replace", value: "${DEEPSEEK_API_KEY}" },
+      "agent.profiles.default.api_key": {
+        mode: "replace",
+        value: "${DEEPSEEK_API_KEY}",
+      },
     };
     expect(collectConfigChanges({}, fields, secrets)).toEqual({
-      "agent.llm.api_key": "${DEEPSEEK_API_KEY}",
+      "agent.profiles.default.api_key": "${DEEPSEEK_API_KEY}",
     });
-    secrets["agent.llm.api_key"] = { mode: "clear" };
+    secrets["agent.profiles.default.api_key"] = { mode: "clear" };
     expect(collectConfigChanges({}, fields, secrets)).toEqual({
-      "agent.llm.api_key": null,
+      "agent.profiles.default.api_key": null,
     });
   });
 
   it("omits an empty secret replacement", () => {
     expect(
       collectConfigChanges({}, fields, {
-        "agent.llm.api_key": { mode: "replace", value: "" },
+        "agent.profiles.default.api_key": { mode: "replace", value: "" },
       }),
     ).toEqual({});
   });
@@ -81,9 +98,9 @@ describe("configuration draft diff", () => {
       configErrorKey({
         code: "E_CONFIG_TYPE",
         message: "invalid",
-        context: { key: "agent.llm.max_tokens" },
+        context: { key: "agent.context.max_tokens" },
       }),
-    ).toBe("agent.llm.max_tokens");
+    ).toBe("agent.context.max_tokens");
     expect(
       configErrorKey({ code: "E_CONFIG_CONFLICT", message: "conflict" }),
     ).toBeNull();
@@ -111,24 +128,21 @@ const profileFields: Record<string, ConfigFieldValue> = {
     value: [{ provider: "openai", model: "gpt-4o-mini", api_key: "sk-…fb" }],
     source: "file", secret: false, set: true, masked: null,
   },
-  "agent.llm.provider": { value: "openai", source: "file", secret: false, set: true, masked: null },
-  "agent.llm.model": { value: "gpt-4o-mini", source: "file", secret: false, set: true, masked: null },
 };
 
 describe("profile and fallback helpers", () => {
   it("catalogs profiles and default", () => {
-    expect(PROFILE_FIELDS).toContain("api_key");
     expect(profileCatalog(profileFields)).toEqual({
       defaultProfile: "fast", names: ["claude", "fast"],
     });
   });
 
-  it("reads default and named profile values", () => {
-    expect(profileValues(profileFields, "default")).toMatchObject({
-      provider: "openai", model: "gpt-4o-mini",
-    });
+  it("reads named profile values", () => {
     expect(profileValues(profileFields, "fast")).toMatchObject({
       provider: "deepseek", model: "deepseek-chat", temperature: 0.2,
+    });
+    expect(profileValues(profileFields, "claude")).toMatchObject({
+      provider: "anthropic", model: "claude-sonnet-5-5",
     });
     expect(fallbackValues(profileFields, 0)).toMatchObject({
       provider: "openai", model: "gpt-4o-mini",
@@ -156,10 +170,36 @@ describe("profile and fallback helpers", () => {
 
   it("validates profile names", () => {
     expect(profileNameError("fast", ["claude"], )).toBeNull();
-    expect(profileNameError("default", [])).toBe("reserved");
+    expect(profileNameError("default", [])).toBeNull();
     expect(profileNameError("token", [])).toBe("reserved");
     expect(profileNameError("a b", [])).toBe("invalid");
     expect(profileNameError("fast", ["fast"])).toBe("exists");
+  });
+});
+
+describe("uniform profiles", () => {
+  it("does not synthesize a default profile", () => {
+    const catalog = profileCatalog(fieldsWith({
+      "agent.default_profile": "fast",
+      "agent.profiles": { fast: {}, claude: {} },
+    }));
+    expect(catalog).toEqual({ defaultProfile: "fast", names: ["claude", "fast"] });
+  });
+
+  it("does not invent a default profile name when the pointer is absent", () => {
+    expect(profileCatalog(fieldsWith({ "agent.profiles": { fast: {} } }))).toEqual({
+      defaultProfile: "",
+      names: ["fast"],
+    });
+  });
+
+  it("lets the default profile be created and edited as a normal profile", () => {
+    expect(RESERVED_PROFILE_NAMES.has("default")).toBe(false);
+    expect(RESERVED_PROFILE_NAMES.has("api_key")).toBe(true);
+    expect(profileValues(
+      fieldsWith({ "agent.profiles": { default: { provider: "x" } } }),
+      "default",
+    )).toEqual({ provider: "x" });
   });
 });
 
@@ -188,7 +228,7 @@ describe("phase 3 configuration helpers", () => {
   });
 
   it("maps keys to their schema section", () => {
-    expect(configKeySection("agent.llm.model", null)).toBe("agent.llm");
+    expect(configKeySection("logging.level", null)).toBe("logging");
     expect(configKeySection("agent.profiles.fast.model", null)).toBe(
       "agent.profiles",
     );
@@ -290,11 +330,11 @@ describe("phase 3 draft edge cases", () => {
 
 describe("phase 4 editor draft reporting", () => {
   const editorFields: Record<string, ConfigFieldValue> = {
-    "agent.llm.model": {
-      value: "gpt-4o-mini", source: "file", secret: false, set: true, masked: null,
-    },
     "agent.profiles": {
-      value: { fast: { provider: "openai", model: "fast-model", api_key: "x" } },
+      value: {
+        default: { provider: "openai", model: "default-model", api_key: "x" },
+        fast: { provider: "openai", model: "fast-model", api_key: "x" },
+      },
       source: "file", secret: false, set: true, masked: null,
     },
     "agent.fallbacks": {
@@ -303,13 +343,13 @@ describe("phase 4 editor draft reporting", () => {
     },
   };
 
-  it("maps the default profile editor to agent.llm", () => {
+  it("maps every profile editor to agent.profiles", () => {
     expect(configEditorDraft(
       { kind: "profile", name: "default" },
       editorFields,
       { model: "deepseek-chat" },
       {},
-    )).toEqual({ section: "agent.llm", dirty: true });
+    )).toEqual({ section: "agent.profiles", dirty: true });
   });
 
   it("maps named profiles and fallbacks to agent.profiles", () => {
@@ -333,7 +373,7 @@ describe("phase 4 editor draft reporting", () => {
       editorFields,
       {},
       {},
-    )).toEqual({ section: "agent.llm", dirty: false });
+    )).toEqual({ section: "agent.profiles", dirty: false });
   });
 
   it("does not report drafts for dialogs without config values", () => {
@@ -349,18 +389,18 @@ describe("phase 4 reload target selection", () => {
     const configuration = {
       ...INITIAL_CONFIGURATION,
       loadedSections: {
-        "agent.llm": { loading: false, error: null, loadedAtRevision: "rev-1" },
+        "agent.profiles": { loading: false, error: null, loadedAtRevision: "rev-1" },
         logging: { loading: false, error: null, loadedAtRevision: "rev-1" },
       },
     };
-    expect(configReloadSections(configuration, ["agent.llm"])).toEqual([
-      "agent.llm", "logging",
+    expect(configReloadSections(configuration, ["agent.profiles"])).toEqual([
+      "agent.profiles", "logging",
     ]);
   });
 
   it("falls back to the provided sections when nothing is loaded", () => {
     expect(configReloadSections(
-      { ...INITIAL_CONFIGURATION, loadedSections: {} }, ["agent.llm"],
-    )).toEqual(["agent.llm"]);
+      { ...INITIAL_CONFIGURATION, loadedSections: {} }, ["agent.profiles"],
+    )).toEqual(["agent.profiles"]);
   });
 });

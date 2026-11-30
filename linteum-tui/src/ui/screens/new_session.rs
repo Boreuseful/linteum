@@ -19,7 +19,14 @@ pub fn new_session_lines(state: &TuiState, theme: &Theme) -> Vec<Line<'static>> 
         Line::from(format!("Workspace  [{} ]", form.workspace)),
         Line::from("           path on the gateway host (attach mode)"),
         Line::from(format!("Title      [{} ]", form.title)),
-        Line::from(format!("Profile    {} (read-only)", form.profile)),
+        Line::from(format!(
+            "Profile    {} (read-only)",
+            if form.profile.trim().is_empty() {
+                "default (follows agent.default_profile)".to_owned()
+            } else {
+                form.profile.clone()
+            }
+        )),
         Line::from(format!(
             "Mode       {} (read-only)",
             if form.mode.trim().is_empty() {

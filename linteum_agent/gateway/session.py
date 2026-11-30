@@ -38,6 +38,7 @@ from .errors import (
     E_BUSY,
     E_INTERNAL,
     E_MODE_BUSY,
+    E_PROFILE_BUSY,
     E_PROTOCOL,
     E_SESSION_LOCKED,
     E_SESSION_NOT_FOUND,
@@ -228,6 +229,7 @@ class SessionGateway:
             raise
 
         state = await self._seed_state_mode(state)
+        state = await self._seed_state_profile(state)
         self._state = state
         self._expected = (events[-1].seq + 1) if events else 1
         self._started = True
@@ -286,6 +288,37 @@ class SessionGateway:
             return state
         seeded = await self._seed_initial_mode()
         return replace(state, mode=seeded) if seeded is not None else state
+
+    async def _seed_initial_profile(self) -> Optional[str]:
+        """The session's persisted profile before any ``system.profile.changed``."""
+        lookup = getattr(self.host, "session", None)
+        handle = lookup(self.session_id) if callable(lookup) else None
+        if handle is not None and getattr(handle, "profile", None):
+            return handle.profile
+        get_info = getattr(self.host, "get_session_info", None)
+        if not callable(get_info):
+            return None
+        info = await get_info(self.session_id)
+        if info is None:
+            return None
+        profile = (info.metadata or {}).get("profile")
+        return str(profile) if profile else None
+
+    async def _seed_state_profile(self, state: ProjectorState) -> ProjectorState:
+        """Seed ``snapshot.profile`` from the host-owned binding.
+
+        The handle/metadata profile is the persisted source of truth: the WAL
+        only records ``system.profile.changed`` events, so an explicit
+        ``open_session(..., profile=...)`` override on an existing id (which
+        rewrites the metadata without a new event) would otherwise be
+        shadowed by the older replayed value.
+        """
+        persisted = await self._seed_initial_profile()
+        if persisted is None:
+            return state
+        if state.profile is None or state.profile != persisted:
+            return replace(state, profile=persisted)
+        return state
 
     async def close(self) -> None:
         if self._closed:
@@ -520,7 +553,7 @@ class SessionGateway:
         """Route one validated command; returns the ``result`` payload."""
         if self.read_only and cmd.name in (
             "user.message", "user.interrupt", "agent.resume",
-            "session.mode.set", "session.task.stop",
+            "session.mode.set", "session.profile.set", "session.task.stop",
         ):
             raise GatewayError(
                 E_SESSION_LOCKED,
@@ -570,6 +603,8 @@ class SessionGateway:
                 return _receipt(committed)
             if cmd.name == "session.mode.set":
                 return await self._mode_set(cmd, connection)
+            if cmd.name == "session.profile.set":
+                return await self._profile_set(cmd, connection)
             if cmd.name == "session.subscribe":
                 return await self._subscribe(cmd, connection)
             if cmd.name == "session.unsubscribe":
@@ -799,6 +834,51 @@ class SessionGateway:
                 "skills": len(binding.resolution.filtered_skills),
             },
             "warnings": list(handle.warnings),
+        }
+
+    async def _profile_set(self, cmd: Command, connection: "ClientConnection") -> dict:
+        """Explicitly switch this session's provider/model (§3.7 / I25)."""
+        profile = cmd.args["profile"]
+        current = self.host.session(self.session_id)
+        before = current.profile if current is not None else None
+        async with self._input_lock:
+            busy = (
+                self._state.phase != phases.IDLE
+                or bool(self._input_queue)
+                or self._published_input_pending
+            )
+        if busy:
+            raise GatewayError(
+                E_PROFILE_BUSY,
+                "session is busy; wait for the current round to finish",
+                location=LOCATION_SESSION,
+                retryable=True,
+            )
+        try:
+            handle = await self.host.switch_session_profile(
+                self.session_id, profile, trace_id=cmd.trace_id,
+            )
+        except ConfigError as exc:
+            raise GatewayError(
+                exc.code, str(exc),
+                location=LOCATION_SESSION,
+                retryable=exc.code == E_PROFILE_BUSY,
+                context={"key": exc.key},
+            ) from exc
+        cfg = self.host.current_config()
+        try:
+            llm = cfg.agent.profile(handle.profile)
+        except ConfigError:  # pragma: no cover - config changed mid-command
+            provider = model = None
+        else:
+            provider, model = llm.provider, llm.model
+        return {
+            "session_id": self.session_id,
+            "changed": handle.profile != before,
+            "profile": handle.profile,
+            "provider": provider,
+            "model": model,
+            "config_digest": handle.config_digest,
         }
 
     async def _approval_decide(self, cmd: Command, connection: "ClientConnection") -> dict:
@@ -1088,6 +1168,7 @@ class SessionGateway:
         try:
             entries, state = await self._replay_entries(after_seq)
             state = await self._seed_state_mode(state)
+            state = await self._seed_state_profile(state)
             await connection.send_replay_frame(Frame.create(
                 "snapshot",
                 snapshot_payload(state),
@@ -1227,6 +1308,7 @@ class SessionGateway:
             included += 1
 
         state = await self._seed_state_mode(state)
+        state = await self._seed_state_profile(state)
         payload = {
             "after_seq": after_seq,
             "next_seq": next_seq,

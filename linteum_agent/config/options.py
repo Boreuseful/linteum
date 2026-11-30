@@ -38,7 +38,9 @@ class SessionOptions:
 
     workspace: Path | str
     session_id: Optional[str] = None
-    profile: str = "default"
+    #: ``None`` means "no explicit choice": follow the session's persisted
+    #: profile (resume) or ``agent.default_profile`` (new session).
+    profile: Optional[str] = None
     mode: Optional[str] = None
     title: Optional[str] = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
@@ -75,7 +77,7 @@ class SessionOptions:
                 code="E_SESSION_ID",
                 hint="choose a session id that does not start with 'host:'",
             )
-        if not _PROFILE.match(self.profile):
+        if self.profile is not None and not _PROFILE.match(self.profile):
             raise ConfigError(
                 f"invalid profile name: {self.profile!r}",
                 key="profile",

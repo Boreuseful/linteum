@@ -132,7 +132,7 @@ class LLMExecutor:
             return
 
         last: Optional[tuple] = None
-        for provider, model, adapter in candidates:
+        for provider, model, adapter, adapter_key in candidates:
             capability = adapter.capabilities(model)
             # ★ 别名（req.model，如 "default"）必须替换为链上解析出的真实模型，
             #   否则会把别名当作 model 发给 provider（DeepSeek 会回 400 Model Not Exist）。
@@ -156,14 +156,14 @@ class LLMExecutor:
             }))
             outcome = await self._run_candidate(ev, adapter, model, scoped, provider)
             if outcome is None:
-                self.router.pin(ev.session_id, provider, model)  # I25
+                self.router.pin(ev.session_id, adapter_key, model)  # I25
                 return
             if outcome is _CANCELLED:
                 return  # cooperatively cancelled: llm.failed already emitted, stop
             error, code, detail, exc = outcome
             policy = policy_for(error)
             if policy.breaker_count and self.router.breaker is not None:
-                self.router.breaker.record((provider, model), ok=False)
+                self.router.breaker.record((adapter_key, model), ok=False)
             if policy.isolate:
                 await self.bus.publish(ev.child("system.provider.quarantined",
                                                 {"provider": provider, "model": model}))

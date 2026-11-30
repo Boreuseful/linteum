@@ -30,6 +30,7 @@ export function InfoPanel(_props: PanelProps) {
         <Stat label={strings.panel.phase} value={active.phase} />
         <Stat label={strings.panel.round} value={String(active.round)} />
         <Stat label={strings.panel.model} value={active.boundModel ?? "—"} />
+        <Stat label={strings.panel.profile} value={active.profile ?? "—"} />
         <Stat
           label={strings.panel.mode}
           value={active.mode ? modeLabel(active.mode) : "—"}

@@ -106,6 +106,7 @@ KNOWN_TYPES: frozenset = frozenset(
         "system.provider.degraded",
         "system.provider.quarantined",
         "system.mode.changed",
+        "system.profile.changed",
         # §7.2 context & storage domain
         "context.assembled",
         "context.compaction.requested",

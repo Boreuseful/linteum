@@ -14,7 +14,7 @@ import {
   fieldMatches,
   sectionMatches,
 } from "../src/ui/settings/sections";
-import { SettingsPage } from "../src/ui/layout/SettingsPage";
+import { ProvidersSection, SettingsPage } from "../src/ui/layout/SettingsPage";
 
 function spec(overrides: Partial<ConfigFieldSpec>): ConfigFieldSpec {
   return {
@@ -97,7 +97,7 @@ describe("ConfigFieldControl", () => {
   it("keeps secrets masked and offers replace/clear", () => {
     const html = renderField(
       spec({
-        key: "agent.llm.api_key",
+        key: "agent.profiles.default.api_key",
         type: "secret",
         secret: true,
         nullable: true,
@@ -168,14 +168,8 @@ describe("ConfigSettingsSection", () => {
     title_i18n: { en: "Context budget" },
   });
   const schema = {
-    version: 1,
+    version: 2,
     sections: [
-      {
-        key: "agent.llm",
-        title: "LLM section",
-        title_i18n: { en: "LLM section" },
-        fields: [spec({ key: "agent.llm.model", title: "Model", section: "agent.llm" })],
-      },
       {
         key: "agent.profiles",
         title: "Profiles section",
@@ -251,7 +245,6 @@ describe("ConfigSettingsSection", () => {
     expect(html).toContain("Context");
     expect(html).toContain("Plugins");
     expect(html).not.toContain(en.settings.configuration);
-    expect(html).not.toContain("LLM section");
     expect(html).not.toContain("Profiles section");
     expect(html).not.toContain("Allowed plugins");
     expect(html).not.toContain("Interface section");
@@ -382,9 +375,6 @@ describe("settings sidebar search helpers", () => {
       sections: [
         contextSection,
         {
-          key: "agent.llm", title: "LLM", title_i18n: {}, fields: [],
-        },
-        {
           key: "agent.profiles", title: "Profiles", title_i18n: {}, fields: [],
         },
         {
@@ -414,5 +404,122 @@ describe("settings sidebar search helpers", () => {
       .toBe(true);
     expect(fieldMatches(contextSection.fields[0], "budget", "env", value, "en"))
       .toBe(false);
+  });
+});
+
+describe("ProvidersSection profiles", () => {
+  const llmItems: ConfigFieldSpec[] = [
+    spec({
+      key: "provider",
+      type: "enum",
+      enum: ["openai", "deepseek"],
+      allow_custom: true,
+      title: "Provider",
+      section: "agent.profiles",
+    }),
+    spec({ key: "model", type: "str", title: "Model", section: "agent.profiles" }),
+    spec({
+      key: "api_key",
+      type: "str",
+      secret: true,
+      nullable: true,
+      title: "API Key",
+      section: "agent.profiles",
+    }),
+  ];
+  const profilesSchema = {
+    version: 2,
+    sections: [{
+      key: "agent.profiles",
+      title: "Model Profiles",
+      title_i18n: { en: "Model Profiles" },
+      fields: [
+        spec({
+          key: "agent.default_profile",
+          type: "str",
+          title: "Default profile",
+          section: "agent.profiles",
+        }),
+        spec({
+          key: "agent.profiles",
+          type: "map",
+          item_type: "object",
+          item_section: "agent.profiles",
+          section: "agent.profiles",
+          item_fields: llmItems,
+        }),
+        spec({
+          key: "agent.fallbacks",
+          type: "list",
+          item_type: "object",
+          item_section: "agent.profiles",
+          section: "agent.profiles",
+          item_fields: llmItems,
+        }),
+      ],
+    }],
+  };
+
+  function seedProfiles(): void {
+    store.dispatch({
+      type: "gateway/hello",
+      hello: {
+        instance_id: "instance-1",
+        protocol: 2,
+        features: ["config", "config.settings", "config.profiles"],
+        limits: {},
+      },
+    });
+    store.dispatch({
+      type: "configuration/loaded",
+      result: {
+        revision: "rev-1",
+        path: "/tmp/config.yaml",
+        exists: true,
+        manage: true,
+        writable: true,
+        schema: profilesSchema,
+        fields: {
+          // Deliberately not the literal name "default": a regression to
+          // hardcoding `default` as the badge target must fail these tests.
+          "agent.default_profile": field({ value: "fast", source: "file" }),
+          "agent.profiles": field({
+            value: {
+              default: { provider: "openai", model: "gpt-default" },
+              fast: { provider: "deepseek", model: "deepseek-chat" },
+            },
+            source: "file",
+          }),
+          "agent.fallbacks": field({ value: [], source: "file" }),
+        },
+        runtimeScopes: {},
+        issues: [],
+      },
+      sections: ["agent.profiles"],
+      fieldsIncluded: true,
+    });
+  }
+
+  it("renders every profile uniformly and badges the configured default", () => {
+    seedProfiles();
+    const html = renderToStaticMarkup(<ProvidersSection />);
+    expect(html).toContain("gpt-default");
+    expect(html).toContain("deepseek-chat");
+    expect(html).not.toContain("agent.llm");
+    // One accent badge, on the profile named by agent.default_profile
+    // ("fast", not the literal name "default").
+    expect(html.split('class="badge badge-accent"').length - 1).toBe(1);
+    const defaultName = html.indexOf(">default<");
+    const fastName = html.indexOf(">fast<");
+    const accent = html.indexOf('class="badge badge-accent"');
+    expect(fastName).toBeGreaterThan(defaultName);
+    // The badge row renders right after its profile name span.
+    expect(accent).toBeGreaterThan(fastName);
+  });
+
+  it("offers the same edit actions to the profile named default", () => {
+    seedProfiles();
+    const html = renderToStaticMarkup(<ProvidersSection />);
+    expect(html.split(en.settings.profileEdit).length - 1).toBe(2);
   });
 });

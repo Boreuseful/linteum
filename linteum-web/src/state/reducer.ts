@@ -33,6 +33,7 @@ import {
   configUnsetArgs,
   modeSetArgs,
   pluginSetAllowedArgs,
+  profileSetArgs,
   sessionCreateArgs,
   sessionListArgs,
   sessionSubscribeArgs,
@@ -546,6 +547,29 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
           contextError: null,
         };
       }
+      break;
+    }
+
+    case "session.profile.changed": {
+      // The profile is per-session state: mirror it into the cached summary so
+      // the header and details agree with the binding the frame announced.
+      const info = next.info
+        ? {
+            ...next.info,
+            metadata: { ...(next.info.metadata ?? {}), profile: frame.to },
+          }
+        : null;
+      next = {
+        ...next,
+        profile: frame.to,
+        // The switch result already knows the provider/model; show it now
+        // instead of waiting for the next assistant message.
+        boundModel:
+          frame.provider && frame.model
+            ? `${frame.provider}/${frame.model}`
+            : next.boundModel,
+        info,
+      };
       break;
     }
 
@@ -1366,7 +1390,7 @@ export function reduce(state: AppState, action: Action): Reduced {
       const draftSections = { ...cfg.draftSections };
       for (const section of action.sections ?? []) draftSections[section] = false;
       const loaded = Object.keys(cfg.loadedSections);
-      const target = loaded.length > 0 ? loaded : ["agent.llm", "agent.profiles"];
+      const target = loaded.length > 0 ? loaded : ["agent.profiles"];
       return {
         state: {
           ...state,
@@ -1667,6 +1691,20 @@ export function reduce(state: AppState, action: Action): Reduced {
             type: "command",
             name: "session.mode.set",
             args: modeSetArgs(action.modeName),
+            sessionId: state.active.id,
+          },
+        ],
+      };
+
+    case "intent/profileSet":
+      if (!state.active) return noEffects(state);
+      return {
+        state,
+        effects: [
+          {
+            type: "command",
+            name: "session.profile.set",
+            args: profileSetArgs(action.profile),
             sessionId: state.active.id,
           },
         ],

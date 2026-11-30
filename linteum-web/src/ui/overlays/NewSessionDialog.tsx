@@ -17,7 +17,7 @@ function initialWorkspace(): string {
 export function NewSessionDialog({ onClose }: { onClose: () => void }) {
   const strings = useStrings();
   const { connection, configuration } = useAppState();
-  const { defaultProfile, names } = profileCatalog(configuration.fields);
+  const { names } = profileCatalog(configuration.fields);
   const [workspace, setWorkspace] = useState(initialWorkspace);
   const [title, setTitle] = useState("");
   const [profile, setProfile] = useState("");
@@ -27,7 +27,7 @@ export function NewSessionDialog({ onClose }: { onClose: () => void }) {
   // fields (rather than `schema`) also covers a schema-only settings bootstrap.
   useEffect(() => {
     if (connection.status === "ready" && needsProfileFields(configuration)) {
-      controller.refreshConfig(["agent.llm", "agent.profiles"]);
+      controller.refreshConfig(["agent.profiles"]);
     }
   }, [connection.status, configuration.fields]);
 
@@ -98,17 +98,12 @@ export function NewSessionDialog({ onClose }: { onClose: () => void }) {
           value={profile}
           onChange={(event) => setProfile(event.target.value)}
         >
-          <option value="">
-            {strings.overlays.sessionProfileDefault} ({defaultProfile})
-          </option>
-          <option value="default">{strings.overlays.sessionProfileDefaultLlm}</option>
-          {names
-            .filter((name) => name !== "default")
-            .map((name) => (
-              <option key={name} value={name}>
-                {name}
-              </option>
-            ))}
+          <option value="">{strings.overlays.sessionProfileDefaultLlm}</option>
+          {names.map((name) => (
+            <option key={name} value={name}>
+              {name}
+            </option>
+          ))}
         </select>
         <div className="form-hint">{strings.overlays.sessionProfileHint}</div>
       </div>

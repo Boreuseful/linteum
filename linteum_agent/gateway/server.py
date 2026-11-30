@@ -24,7 +24,7 @@ import json
 import time
 import uuid
 from dataclasses import fields
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.meta import (
     FILE_ONLY_KEYS,
@@ -37,12 +37,18 @@ from ..config.meta import (
 from ..config.options import SessionOptions
 from ..config.schema import AppConfig, ConfigError, GatewaySettings, LLMConfig, app_to_dict
 from ..config.service import ChangeSet, ConfigService, EffectiveConfig, env_var_for
-from ..runtime.host import AgentHost, SessionLocked, SessionNotFound
+from ..runtime.host import (
+    AgentHost,
+    SessionLocked,
+    SessionNotFound,
+    session_profile_explicit,
+)
 from ..runtime.plugins.errors import PluginError, PluginManifestError, PluginNotFound
 from .config_scope import LIVE, runtime_scope
 from .errors import (
     E_CONFIG_COMPOSITE_UNSUPPORTED,
     E_CONFIG_IO,
+    E_CONFIG_LEGACY,
     E_CONFIG_LOCAL_ONLY,
     E_CONFIG_MANAGE_DISABLED,
     E_CONFIG_PROFILE_EXISTS,
@@ -116,8 +122,6 @@ _CONFIG_SAFE_MESSAGES = {
     "E_CONFIG_CONFLICT": "configuration changed since it was read",
     "E_CONFIG_PARSE": "configuration file is not valid YAML",
     "E_CONFIG_IO": "configuration file is not readable",
-    "E_CONFIG_PROVIDER_CONFLICT": "provider settings conflict with another profile",
-    "E_CONFIG_PROVIDER_PARAMS": "provider request defaults differ between profiles",
     "E_CONFIG_PROFILE_NOT_FOUND": "configured profile does not exist",
     "E_CONFIG_FORCE_BACKGROUND_ALLOW": "force_background requires agent.background.allow",
     "E_CONFIG_PROFILE_IN_USE": "profile is still referenced",
@@ -125,10 +129,14 @@ _CONFIG_SAFE_MESSAGES = {
     "E_CONFIG_PROFILE_INCOMPLETE": "profile is missing required fields",
     "E_CONFIG_PROFILE_RESERVED": "profile name is reserved",
     "E_CONFIG_PROFILE_NAME": "invalid profile name",
+    "E_CONFIG_LEGACY": "legacy configuration key is not supported",
+    "E_CONFIG_MIGRATION_CONFLICT": "conflicting legacy LLM configuration",
+    "E_CONFIG_MIGRATED": "configuration was migrated in memory",
+    "E_CONFIG_PROFILES_EMPTY": "at least one LLM profile is required",
 }
 
-#: Profile names that must never be created (they collide with the secret
-#: masking of ``agent.profiles`` leaves or with ``agent.llm`` itself).
+#: Profile names that must never be created: they collide with the secret
+#: masking of ``agent.profiles`` leaves.  ``default`` is an ordinary name.
 _RESERVED_PROFILE_NAMES = frozenset({"api_key", "password", "secret", "token"})
 
 #: Upper bound for one scalar-list write (web-config Phase 3 §6.3.3).
@@ -799,7 +807,9 @@ class GatewayServer:
             options = SessionOptions(
                 workspace=args["workspace"],
                 session_id=args.get("session_id"),
-                profile=args.get("profile") or self._current_config().agent.default_profile,
+                # ``None`` means "no explicit choice"; the host resolves the
+                # default and records ``profile_explicit`` (§3.3).
+                profile=args.get("profile"),
                 mode=args.get("mode"),
                 title=args.get("title"),
                 metadata=dict(args.get("metadata") or {}),
@@ -1117,6 +1127,30 @@ class GatewayServer:
             for prefix in FILE_ONLY_KEYS
         )
 
+    @staticmethod
+    def _is_llm_config_key(key: str) -> bool:
+        """True for the config keys the LLM routing/adapters are built from."""
+        return (
+            key == "agent.default_profile"
+            or key == "agent.profiles"
+            or key.startswith("agent.profiles.")
+            or key == "agent.fallbacks"
+            or key.startswith("agent.fallbacks.")
+        )
+
+    def _schedule_llm_config_apply(self) -> None:
+        """Event-loop thread: hot-apply LLM config without a restart."""
+        try:
+            asyncio.get_running_loop().create_task(self._apply_llm_config())
+        except RuntimeError:
+            pass
+
+    async def _apply_llm_config(self) -> None:
+        try:
+            await self.host.apply_llm_config()
+        except Exception:  # noqa: BLE001 - live apply must not break the write
+            logger.warning("live LLM config apply failed", exc_info=True)
+
     def _on_config_change(self, change_set: ChangeSet) -> None:
         """Config listener (write thread): live-apply, then marshal a push."""
         if not change_set.changes:
@@ -1129,6 +1163,11 @@ class GatewayServer:
                 self.host.apply_live_config()
             except Exception:  # noqa: BLE001 - live apply must not break the write
                 logger.warning("live config apply failed", exc_info=True)
+        if any(self._is_llm_config_key(change.key) for change in change_set.changes):
+            try:
+                loop.call_soon_threadsafe(self._schedule_llm_config_apply)
+            except RuntimeError:
+                pass
         keys = [
             {"key": change.key, "scope": runtime_scope(change.key)}
             for change in change_set.changes
@@ -1249,6 +1288,18 @@ class GatewayServer:
         self._require_config_read(connection)
         service = self._config_service_or_error()
         sections = command.args.get("sections")
+        if sections:
+            for section in sections:
+                if section == "agent.llm" or section.startswith("agent.llm."):
+                    raise GatewayError(
+                        E_CONFIG_LEGACY,
+                        "agent.llm is no longer supported",
+                        location=LOCATION_SERVER,
+                        context={
+                            "key": section,
+                            "hint": "use agent.profiles",
+                        },
+                    )
         include_schema = command.args.get("include_schema")
         if include_schema is None:
             include_schema = True
@@ -1323,17 +1374,34 @@ class GatewayServer:
 
     def _config_prepare(self, service: ConfigService,
                         keys) -> None:
-        """Reject env-owned and composite keys before touching the file."""
+        """Reject legacy, env-owned and composite keys before touching the file."""
         effective = service.effective(strict=False)
         for key in keys:
+            if key == "agent.llm" or key.startswith("agent.llm."):
+                raise GatewayError(
+                    E_CONFIG_LEGACY,
+                    "agent.llm is no longer supported",
+                    location=LOCATION_SERVER,
+                    context={
+                        "key": key,
+                        "hint": "use agent.profiles.<name>.<field>",
+                    },
+                )
             if effective.source(key) == "env":
+                env_key = key
+                for parent in ("agent.profiles", "agent.fallbacks"):
+                    if key.startswith(parent + "."):
+                        # Dynamic leaves have no per-leaf env override; the
+                        # whole map/list comes from one variable.
+                        env_key = parent
+                        break
                 raise GatewayError(
                     E_CONFIG_READONLY,
                     f"{key} is overridden by the environment",
                     location=LOCATION_SERVER,
                     context={
                         "key": key,
-                        "env_var": env_var_for(key, service.prefix),
+                        "env_var": env_var_for(env_key, service.prefix),
                         "hint": "unset the environment variable and restart",
                     },
                 )
@@ -1402,8 +1470,8 @@ class GatewayServer:
 
         def _apply() -> dict:
             self._config_expected_revision(service, expected)
-            self._config_check_list_limits(changes)
             self._config_prepare(service, changes)
+            self._config_check_list_limits(changes)
             change_set = service.update(
                 changes, expected_revision=expected, persist=persist,
             )
@@ -1497,12 +1565,20 @@ class GatewayServer:
         values: Mapping[str, Any],
         *,
         creating: bool,
+        provider_pool: Sequence[Mapping[str, Any]] = (),
     ) -> dict:
         """Merge a partial LLM values dict over the raw file values (§5.3).
 
         Omitting a field keeps the stored value (or ``None`` for a new
         profile); a literal ``null`` clears it.  A new profile must set
         ``provider`` and ``model``.
+
+        A new entry — or one whose provider changed — inherits the
+        provider-level connection fields (``api_key`` / ``base_url`` /
+        ``openai_mode``) from an existing entry for the same provider unless
+        the caller set them explicitly.  One adapter is registered per
+        provider, so those fields are provider-level; a partial create must not
+        look like a credential conflict.
         """
         unknown = sorted(set(values) - _LLM_FIELDS)
         if unknown:
@@ -1514,6 +1590,24 @@ class GatewayServer:
             )
         merged = dict(existing)
         merged.update(dict(values))
+        provider = merged.get("provider")
+        provider_changed = (
+            isinstance(existing.get("provider"), str)
+            and existing.get("provider") != provider
+        )
+        if provider and (creating or provider_changed):
+            same = next(
+                (
+                    entry for entry in provider_pool
+                    if isinstance(entry, Mapping)
+                    and entry.get("provider") == provider
+                ),
+                None,
+            )
+            for field in ("api_key", "base_url", "openai_mode"):
+                if field in values:
+                    continue
+                merged[field] = None if same is None else same.get(field)
         if creating and (not merged.get("provider") or not merged.get("model")):
             raise GatewayError(
                 E_CONFIG_PROFILE_INCOMPLETE,
@@ -1540,8 +1634,8 @@ class GatewayServer:
         )
 
     @staticmethod
-    def _config_reserved_profile_name(name: str, *, creating: bool) -> None:
-        """Reject secret-like names; ``default`` may not name a *new* profile."""
+    def _config_reserved_profile_name(name: str) -> None:
+        """Reject secret-like names; ``default`` is an ordinary profile."""
         if name in _RESERVED_PROFILE_NAMES:
             raise GatewayError(
                 E_CONFIG_PROFILE_RESERVED,
@@ -1552,19 +1646,14 @@ class GatewayServer:
                     "hint": "choose a different profile name",
                 },
             )
-        if creating and name == "default":
-            raise GatewayError(
-                E_CONFIG_PROFILE_RESERVED,
-                "profile name 'default' is reserved for agent.llm",
-                location=LOCATION_SERVER,
-                context={
-                    "name": name,
-                    "hint": "edit agent.llm through config.profile.set {name: default}",
-                },
-            )
 
     async def _sessions_using_profile(self, name: str) -> list[str]:
-        """Best-effort session catalogue scan for ``metadata.profile`` (§5.4)."""
+        """Best-effort scan for **explicitly** bound ``metadata.profile`` (§5.4).
+
+        Implicit sessions follow ``agent.default_profile`` and therefore do not
+        pin a profile name; deleting a non-default profile must not be blocked
+        by them.
+        """
         matching: list[str] = []
         offset = 0
         limit = 200
@@ -1576,7 +1665,10 @@ class GatewayServer:
             if not infos:
                 break
             for info in infos:
-                if str(info.metadata.get("profile") or "") == name:
+                metadata = info.metadata or {}
+                if session_profile_explicit(metadata) and (
+                    str(metadata.get("profile") or "") == name
+                ):
                     matching.append(info.session_id)
                 if len(matching) >= cap:
                     break
@@ -1587,7 +1679,7 @@ class GatewayServer:
 
     async def _config_profile_set(self, connection: ClientConnection,
                                   command: Command) -> dict:
-        """Create/edit a named LLM profile; ``default`` edits ``agent.llm`` (§5.3)."""
+        """Create/edit one entry of ``agent.profiles`` (``default`` is normal, §5.3)."""
         service = self._require_config_write(connection)
         name = str(command.args["name"])
         values = dict(command.args["values"])
@@ -1596,33 +1688,15 @@ class GatewayServer:
         def _apply() -> dict:
             self._config_expected_revision(service, expected)
             file_config = self._config_file_config(service)
-            if name == "default":
-                updates = {
-                    f"agent.llm.{key}": value for key, value in values.items()
-                }
-                effective = self._config_effective(service)
-                for key in updates:
-                    if effective.source(key) == "env":
-                        raise GatewayError(
-                            E_CONFIG_READONLY,
-                            f"{key} is overridden by the environment",
-                            location=LOCATION_SERVER,
-                            context={
-                                "key": key,
-                                "env_var": env_var_for(key, service.prefix),
-                                "hint": "unset the environment variable and restart",
-                            },
-                        )
-                change_set = service.update(
-                    updates, expected_revision=expected,
-                )
-                return self._config_result(change_set, service)
             self._config_composite_readonly(service, "agent.profiles")
-            profiles = app_to_dict(file_config)["agent"]["profiles"]
+            raw_agent = app_to_dict(file_config)["agent"]
+            profiles = raw_agent["profiles"]
+            fallbacks = raw_agent["fallbacks"]
             creating = name not in profiles
-            self._config_reserved_profile_name(name, creating=creating)
+            self._config_reserved_profile_name(name)
             merged = self._merge_llm_values(
                 profiles.get(name, {}), values, creating=creating,
+                provider_pool=(*profiles.values(), *fallbacks),
             )
             profiles[name] = merged
             change_set = service.update(
@@ -1646,16 +1720,6 @@ class GatewayServer:
         name = str(command.args["name"])
         expected = command.args.get("expected_revision")
         confirm = bool(command.args.get("confirm_in_use", False))
-        if name == "default":
-            raise GatewayError(
-                E_CONFIG_PROFILE_RESERVED,
-                "profile name 'default' is reserved for agent.llm",
-                location=LOCATION_SERVER,
-                context={
-                    "name": name,
-                    "hint": "edit agent.llm through config.profile.set {name: default}",
-                },
-            )
         if not confirm:
             sessions = await self._sessions_using_profile(name)
             if sessions:
@@ -1726,7 +1790,7 @@ class GatewayServer:
 
     async def _config_profile_duplicate(self, connection: ClientConnection,
                                         command: Command) -> dict:
-        """Copy a profile (or ``agent.llm``) with its raw secret (§5.5)."""
+        """Copy one ``agent.profiles`` entry with its raw secret (§5.5)."""
         service = self._require_config_write(connection)
         source_name = str(command.args["from"])
         name = str(command.args["name"])
@@ -1737,7 +1801,7 @@ class GatewayServer:
             self._config_composite_readonly(service, "agent.profiles")
             file_config = self._config_file_config(service)
             profiles = app_to_dict(file_config)["agent"]["profiles"]
-            self._config_reserved_profile_name(name, creating=True)
+            self._config_reserved_profile_name(name)
             if name in profiles:
                 raise GatewayError(
                     E_CONFIG_PROFILE_EXISTS,
@@ -1745,17 +1809,14 @@ class GatewayServer:
                     location=LOCATION_SERVER,
                     context={"name": name},
                 )
-            if source_name == "default":
-                source = app_to_dict(file_config)["agent"]["llm"]
-            else:
-                source = profiles.get(source_name)
-                if source is None:
-                    raise GatewayError(
-                        E_CONFIG_PROFILE_NOT_FOUND,
-                        "profile does not exist",
-                        location=LOCATION_SERVER,
-                        context={"name": source_name},
-                    )
+            source = profiles.get(source_name)
+            if source is None:
+                raise GatewayError(
+                    E_CONFIG_PROFILE_NOT_FOUND,
+                    "profile does not exist",
+                    location=LOCATION_SERVER,
+                    context={"name": source_name},
+                )
             profiles[name] = copy.deepcopy(source)
             change_set = service.update(
                 {"agent.profiles": profiles}, expected_revision=expected,
@@ -1784,15 +1845,21 @@ class GatewayServer:
             self._config_expected_revision(service, expected)
             self._config_composite_readonly(service, "agent.fallbacks")
             file_config = self._config_file_config(service)
-            fallbacks = app_to_dict(file_config)["agent"]["fallbacks"]
+            raw_agent = app_to_dict(file_config)["agent"]
+            profiles = raw_agent["profiles"]
+            fallbacks = raw_agent["fallbacks"]
+            provider_pool = (*profiles.values(), *fallbacks)
             if index is None:
                 fallbacks.append(
-                    self._merge_llm_values({}, values, creating=True)
+                    self._merge_llm_values(
+                        {}, values, creating=True, provider_pool=provider_pool,
+                    )
                 )
             else:
                 self._config_fallback_bounds(len(fallbacks), index)
                 fallbacks[index] = self._merge_llm_values(
                     fallbacks[index], values, creating=False,
+                    provider_pool=provider_pool,
                 )
             change_set = service.update(
                 {"agent.fallbacks": fallbacks}, expected_revision=expected,

@@ -1,8 +1,12 @@
 """Adapter registry and route definitions (§43).
 
-``AdapterRegistry`` maps a provider name to its adapter; an alias maps to an
-ordered fallback :class:`Route` of ``(provider, model)`` candidates.  Route
-resolution (pinning, capability filtering) lives in :mod:`linteum_agent.runtime.llm.router`.
+``AdapterRegistry`` maps an **adapter key** to its adapter; an alias maps to an
+ordered fallback :class:`Route` of ``(adapter_key, model)`` candidates.  A key
+is the provider name for provider-keyed registries (tests/embedders) and
+``profile:<name>`` / ``fallback:<index>`` for host-built registries, where the
+same provider may expose several services with different endpoints or
+credentials.  Route resolution (pinning, capability filtering) lives in
+:mod:`linteum_agent.runtime.llm.router`.
 """
 
 from __future__ import annotations
@@ -14,27 +18,39 @@ from .canonical import Capabilities
 from .errors import DuplicateAdapter, NoAdapter
 
 
+def profile_adapter_key(name: str) -> str:
+    """Adapter identity for one ``agent.profiles.<name>`` entry."""
+    return f"profile:{name}"
+
+
+def fallback_adapter_key(index: int) -> str:
+    """Adapter identity for one ``agent.fallbacks[index]`` entry."""
+    return f"fallback:{index}"
+
+
 class AdapterRegistry:
     def __init__(self) -> None:
         self._adapters: dict = {}
         self._aliases: dict = {}
 
     # -- adapters -----------------------------------------------------------
-    def register(self, adapter) -> None:
-        if adapter.provider in self._adapters:
-            raise DuplicateAdapter(adapter.provider)
-        self._adapters[adapter.provider] = adapter
+    def register(self, adapter, *, key: Optional[str] = None) -> None:
+        adapter_key = key or adapter.provider
+        if adapter_key in self._adapters:
+            raise DuplicateAdapter(adapter_key)
+        self._adapters[adapter_key] = adapter
 
-    def get(self, provider: str):
+    def get(self, key: str):
         try:
-            return self._adapters[provider]
+            return self._adapters[key]
         except KeyError as exc:
-            raise NoAdapter(f"no adapter registered for provider {provider!r}") from exc
+            raise NoAdapter(f"no adapter registered for {key!r}") from exc
 
-    def has(self, provider: str) -> bool:
-        return provider in self._adapters
+    def has(self, key: str) -> bool:
+        return key in self._adapters
 
     def providers(self) -> tuple:
+        """Registered adapter keys (provider names for provider-keyed use)."""
         return tuple(self._adapters.keys())
 
     # -- aliases ------------------------------------------------------------
@@ -57,8 +73,8 @@ class AdapterRegistry:
 @dataclass(frozen=True)
 class Route:
     alias: str
-    chain: tuple                     # ((provider, model), ...) preferred first
-    pin_per_session: bool = True     # lock provider/model within a session (I25)
+    chain: tuple                     # ((adapter_key, model), ...) preferred first
+    pin_per_session: bool = True     # lock adapter/model within a session (I25)
     require: frozenset = field(default_factory=frozenset)  # required capabilities (§43)
 
 

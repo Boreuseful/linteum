@@ -102,27 +102,27 @@ Commonly changed fields (omitted fields keep their defaults; run
 `linteum config init` for the complete template):
 
 ```yaml
-version: 1
+version: 2
 
 agent:
-  # The `default` profile, used when no profile is selected.
-  llm:
-    provider: openai              # openai | openai_compatible | anthropic | deepseek | moonshot | qwen | zhipu | siliconflow
-    model: gpt-4o-mini
-    openai_mode: responses        # responses | chat_completions; null = provider default
-    api_key: ${OPENAI_API_KEY}    # ${ENV_VAR} reference, or a literal key (file becomes 0600)
-    base_url: null                # required for openai_compatible and custom endpoints
-    timeout: 60.0
-    temperature: 0.7
-    max_tokens: 4096
-    top_p: null
-    reasoning_effort: null        # e.g. low | medium | high
-    thinking: null                # provider-specific toggle
-
+  # Point at one of the profiles below; sessions without an explicit choice
+  # follow this pointer.
   default_profile: default
 
-  # Named profiles, selected with `linteum chat -p <name>`.
+  # All LLM configuration lives here; `default` is an ordinary name.
   profiles:
+    default:
+      provider: openai            # openai | openai_compatible | anthropic | deepseek | moonshot | qwen | zhipu | siliconflow
+      model: gpt-4o-mini
+      openai_mode: responses      # responses | chat_completions; null = provider default
+      api_key: ${OPENAI_API_KEY}  # ${ENV_VAR} reference, or a literal key (file becomes 0600)
+      base_url: null              # required for openai_compatible and custom endpoints
+      timeout: 60.0
+      temperature: 0.7
+      max_tokens: 4096
+      top_p: null
+      reasoning_effort: null      # e.g. low | medium | high
+      thinking: null              # provider-specific toggle
     fast:
       provider: deepseek
       model: deepseek-chat
@@ -384,17 +384,44 @@ Built-in providers are `openai`, `openai_compatible`, `anthropic`, `deepseek`,
 endpoint and API-key environment variable (`OPENAI_API_KEY`,
 `ANTHROPIC_API_KEY`, `DEEPSEEK_API_KEY`, `MOONSHOT_API_KEY`,
 `DASHSCOPE_API_KEY`, `ZHIPU_API_KEY`, `SILICONFLOW_API_KEY`);
-`openai_compatible` and unknown providers require `base_url`. Profiles that
-share a provider must agree on `base_url`, `api_key`, and `openai_mode`.
+`openai_compatible` and unknown providers require `base_url`. A provider name
+is the protocol kind, not a single service: profiles and fallbacks may share a
+provider while using different endpoints, credentials, and request defaults,
+because each profile/fallback gets its own adapter.
+
+### Upgrading to config v2
+
+Version 2 makes `agent.profiles` the only LLM configuration surface:
+
+- Version-1 files migrate **in memory** on load — nothing is written until a
+  config command (or the web/TUI settings) saves. The next write upgrades the
+  file to `version: 2` and keeps a byte-identical backup of the previous file
+  as `config.yaml.bak.<timestamp>`.
+- The v1 `agent.llm` block maps to `agent.profiles.default`, with
+  `agent.default_profile` pointing at it. A v1 file without `agent.llm` still
+  gains the built-in `default` profile, so named profiles and subagent
+  references keep validating.
+- A version-2 file that still contains `agent.llm` is rejected with
+  `E_CONFIG_LEGACY`: move the block to `agent.profiles.<name>` and point
+  `agent.default_profile` at it.
+- Rollback: older code cannot read a version-2 file. Before downgrading,
+  restore the nearest `config.yaml.bak.<timestamp>` (the untouched
+  version-1 file) and restart. Configuration edits made after the upgrade are
+  lost, and a session that pins a profile created after the backup may not
+  resume until that profile is recreated.
+- Upgrade clients together with the gateway. A client that still expects the
+  v1 `agent.llm` schema cannot render the new catalogue; older clients also
+  ignore the `session.profile` feature, the `session.profile.set` command, and
+  the snapshot's `profile` field.
 
 Useful config commands:
 
 ```bash
 linteum config path
 linteum config list --show-origin --section agent
-linteum config get agent.llm.model
-linteum config set agent.llm.model gpt-4o-mini
-linteum config set agent.llm.api_key '${OPENAI_API_KEY}'
+linteum config get agent.profiles.default.model
+linteum config set agent.profiles.default.model gpt-4o-mini
+linteum config set agent.profiles.default.api_key '${OPENAI_API_KEY}'
 linteum config set agent.profiles '{"fast":{"provider":"deepseek","model":"deepseek-chat"}}'
 linteum config edit               # open $VISUAL/$EDITOR and validate on save
 linteum config validate --effective

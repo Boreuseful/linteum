@@ -32,7 +32,6 @@ pub fn read_python_defaults(path: &Path) -> Result<PythonDefaults, ConfigError> 
         .and_then(parse_theme);
     defaults.show_reasoning = get(&value, &["ui", "show_reasoning"]).and_then(Value::as_bool);
     defaults.language = resolve_str(get(&value, &["ui", "language"]));
-    defaults.default_profile = resolve_str(get(&value, &["agent", "default_profile"]));
     Ok(defaults)
 }
 

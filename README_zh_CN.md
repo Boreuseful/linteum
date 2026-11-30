@@ -96,27 +96,26 @@ linteum serve --ws                         # ws://127.0.0.1:8765
 `linteum config init`）：
 
 ```yaml
-version: 1
+version: 2
 
 agent:
-  # `default` profile，未选择 profile 时使用。
-  llm:
-    provider: openai              # openai | openai_compatible | anthropic | deepseek | moonshot | qwen | zhipu | siliconflow
-    model: gpt-4o-mini
-    openai_mode: responses        # responses | chat_completions；null = provider 默认
-    api_key: ${OPENAI_API_KEY}    # ${ENV_VAR} 引用，或字面量 key（文件会被设为 0600）
-    base_url: null                # openai_compatible 和自定义端点必须填写
-    timeout: 60.0
-    temperature: 0.7
-    max_tokens: 4096
-    top_p: null
-    reasoning_effort: null        # 例如 low | medium | high
-    thinking: null                # provider 专用开关
-
+  # 指向下面某个 profile；未显式选择 profile 的会话跟随它。
   default_profile: default
 
-  # 命名 profile，用 `linteum chat -p <name>` 选择。
+  # 所有 LLM 配置都在这里；`default` 只是普通名字。
   profiles:
+    default:
+      provider: openai            # openai | openai_compatible | anthropic | deepseek | moonshot | qwen | zhipu | siliconflow
+      model: gpt-4o-mini
+      openai_mode: responses      # responses | chat_completions；null = provider 默认
+      api_key: ${OPENAI_API_KEY}  # ${ENV_VAR} 引用，或字面量 key（文件会被设为 0600）
+      base_url: null              # openai_compatible 和自定义端点必须填写
+      timeout: 60.0
+      temperature: 0.7
+      max_tokens: 4096
+      top_p: null
+      reasoning_effort: null      # 例如 low | medium | high
+      thinking: null              # provider 专用开关
     fast:
       provider: deepseek
       model: deepseek-chat
@@ -356,17 +355,38 @@ ordering:
 API key 环境变量（`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、
 `DEEPSEEK_API_KEY`、`MOONSHOT_API_KEY`、`DASHSCOPE_API_KEY`、
 `ZHIPU_API_KEY`、`SILICONFLOW_API_KEY`）；`openai_compatible` 和未知
-provider 必须提供 `base_url`。共享同一 provider 的 profile 必须在
-`base_url`、`api_key` 和 `openai_mode` 上保持一致。
+provider 必须提供 `base_url`。provider 名表示协议类型，而不是单一服务：
+profile 与 fallback 可以共享同一 provider，但使用不同的端点、凭据和请求
+参数，因为每个 profile/fallback 都有独立的 adapter。
+
+### 升级到 config v2
+
+版本 2 让 `agent.profiles` 成为唯一的 LLM 配置入口：
+
+- 版本 1 的文件在**内存中**自动迁移——在某个配置命令（或 Web/TUI 设置页）
+  保存之前不会写盘。下一次写入会把文件升级为 `version: 2`，并保留一份与
+  上一版逐字节相同的备份 `config.yaml.bak.<timestamp>`。
+- v1 的 `agent.llm` 块映射为 `agent.profiles.default`，
+  `agent.default_profile` 继续指向它。没有 `agent.llm` 的 v1 文件也会得到
+  内置的 `default` profile，因此命名 profile 和 subagent 引用依然有效。
+- 仍包含 `agent.llm` 的版本 2 文件会被拒绝并报 `E_CONFIG_LEGACY`：请把该块
+  移到 `agent.profiles.<name>`，并让 `agent.default_profile` 指向它。
+- 回滚：旧版本代码无法读取版本 2 的文件。降级前请恢复最近的
+  `config.yaml.bak.<timestamp>`（未改动的版本 1 文件），然后重启。升级后的
+  配置修改会丢失；若会话固定了备份中不存在的 profile，需先重新创建该 profile
+  才能恢复会话。
+- 客户端应与网关一起升级。仍依赖 v1 `agent.llm` schema 的客户端无法显示新的
+  profile 列表；旧客户端也会忽略 `session.profile` feature、
+  `session.profile.set` 命令和 snapshot 的 `profile` 字段。
 
 常用配置命令：
 
 ```bash
 linteum config path
 linteum config list --show-origin --section agent
-linteum config get agent.llm.model
-linteum config set agent.llm.model gpt-4o-mini
-linteum config set agent.llm.api_key '${OPENAI_API_KEY}'
+linteum config get agent.profiles.default.model
+linteum config set agent.profiles.default.model gpt-4o-mini
+linteum config set agent.profiles.default.api_key '${OPENAI_API_KEY}'
 linteum config set agent.profiles '{"fast":{"provider":"deepseek","model":"deepseek-chat"}}'
 linteum config edit               # 用 $VISUAL/$EDITOR 编辑，保存时校验
 linteum config validate --effective

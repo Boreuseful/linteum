@@ -23,11 +23,11 @@ const getPayload = {
     version: 1,
     sections: [
       {
-        key: "agent.llm",
+        key: "agent.profiles",
         title: "模型",
         fields: [
           {
-            key: "agent.llm.model",
+            key: "agent.profiles.default.model",
             type: "str",
             default: "gpt-4o-mini",
             title: "Model",
@@ -40,7 +40,7 @@ const getPayload = {
             apply_scope: "new_session",
             nullable: false,
             allow_custom: false,
-            section: "agent.llm",
+            section: "agent.profiles",
             item_type: "",
             item_section: "",
           },
@@ -49,14 +49,14 @@ const getPayload = {
     ],
   },
   fields: {
-    "agent.llm.model": {
+    "agent.profiles.default.model": {
       value: "gpt-4o-mini",
       source: "default",
       secret: false,
       set: true,
       masked: null,
     },
-    "agent.llm.api_key": {
+    "agent.profiles.default.api_key": {
       value: null,
       source: "file",
       secret: true,
@@ -64,33 +64,63 @@ const getPayload = {
       masked: "sk-…abcd",
     },
   },
-  runtime_scopes: { "agent.llm.model": "new_session" },
+  runtime_scopes: { "agent.profiles.default.model": "new_session" },
   issues: [],
 };
 
 describe("config commands", () => {
   it("builds gateway-wide config arguments", () => {
-    expect(configGetArgs(["agent.llm"])).toEqual({
-      sections: ["agent.llm"],
+    expect(configGetArgs(["agent.profiles"])).toEqual({
+      sections: ["agent.profiles"],
       include_schema: true,
     });
-    expect(configSetArgs({ "agent.llm.model": "x" }, "rev-1")).toEqual({
-      changes: { "agent.llm.model": "x" },
+    expect(configSetArgs({ "agent.profiles.default.model": "x" }, "rev-1")).toEqual({
+      changes: { "agent.profiles.default.model": "x" },
       expected_revision: "rev-1",
       persist: true,
     });
-    expect(configUnsetArgs(["agent.llm.base_url"], "rev-1")).toEqual({
-      keys: ["agent.llm.base_url"],
+    expect(configUnsetArgs(["agent.profiles.default.base_url"], "rev-1")).toEqual({
+      keys: ["agent.profiles.default.base_url"],
       expected_revision: "rev-1",
     });
   });
 
   it("parses config.get and keeps secrets masked", () => {
     const parsed = parseConfigGetResult(getPayload);
-    expect(parsed?.runtimeScopes["agent.llm.model"]).toBe("new_session");
-    expect(parsed?.fields["agent.llm.api_key"].value).toBeNull();
-    expect(parsed?.fields["agent.llm.api_key"].masked).toBe("sk-…abcd");
+    expect(parsed?.runtimeScopes["agent.profiles.default.model"]).toBe("new_session");
+    expect(parsed?.fields["agent.profiles.default.api_key"].value).toBeNull();
+    expect(parsed?.fields["agent.profiles.default.api_key"].masked).toBe("sk-…abcd");
     expect(parsed?.exists).toBe(true);
+  });
+
+  it("parses composite item field templates", () => {
+    const parsed = parseConfigGetResult({
+      ...getPayload,
+      schema: {
+        version: 2,
+        sections: [{
+          key: "agent.profiles",
+          title: "Model Profiles",
+          fields: [{
+            ...getPayload.schema.sections[0].fields[0],
+            key: "agent.profiles",
+            type: "map",
+            item_type: "object",
+            item_section: "agent.profiles",
+            item_fields: [{
+              ...getPayload.schema.sections[0].fields[0],
+              key: "provider",
+              type: "enum",
+              enum: ["openai", "deepseek"],
+              allow_custom: true,
+            }],
+          }],
+        }],
+      },
+    });
+    const composite = parsed?.schema?.sections[0].fields[0];
+    expect(composite?.item_fields?.map((item) => item.key)).toEqual(["provider"]);
+    expect(composite?.item_fields?.[0].enum).toEqual(["openai", "deepseek"]);
   });
 
   it("parses config.set changes and apply scopes", () => {
@@ -98,17 +128,17 @@ describe("config commands", () => {
       revision: "rev-2",
       changed: true,
       changes: [
-        { key: "agent.llm.model", old: "a", new: "b", scope: "new_session" },
+        { key: "agent.profiles.default.model", old: "a", new: "b", scope: "new_session" },
       ],
       apply: {
-        declared: { live: [], new_session: ["agent.llm.model"], restart: [] },
-        runtime: { "agent.llm.model": "new_session" },
+        declared: { live: [], new_session: ["agent.profiles.default.model"], restart: [] },
+        runtime: { "agent.profiles.default.model": "new_session" },
       },
       warnings: [],
     });
     expect(parsed?.changed).toBe(true);
-    expect(parsed?.changes[0].key).toBe("agent.llm.model");
-    expect(parsed?.apply.runtime["agent.llm.model"]).toBe("new_session");
+    expect(parsed?.changes[0].key).toBe("agent.profiles.default.model");
+    expect(parsed?.apply.runtime["agent.profiles.default.model"]).toBe("new_session");
   });
 
   it("returns null for unusable payloads", () => {
