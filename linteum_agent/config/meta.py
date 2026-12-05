@@ -177,6 +177,12 @@ LLM_FIELD_META: dict[str, dict[str, Any]] = {
         "type": "int",
         "minimum": 1,
     },
+    "context_window": {
+        "title": "模型上下文窗口 tokens",
+        "type": "int",
+        "minimum": 0,
+        "description": "0 表示未知；压缩策略会按此窗口计算触发阈值。",
+    },
     "top_p": {
         "title": "Top P",
         "type": "float",
@@ -242,12 +248,68 @@ FIELD_META: dict[str, dict[str, Any]] = {
     "agent.context.keep_last_messages": {
         "title": "保留最近消息数",
         "type": "int",
-        "minimum": 1,
+        "minimum": 0,
     },
     "agent.context.max_summary_tokens": {
         "title": "摘要 tokens 上限",
         "type": "int",
         "minimum": 1,
+    },
+    "agent.context.window_tokens": {
+        "title": "模型窗口 tokens",
+        "type": "int",
+        "minimum": 0,
+    },
+    "agent.context.trigger_ratio": {
+        "title": "触发窗口比例",
+        "type": "float",
+        "minimum": 0.0,
+        "maximum": 1.0,
+    },
+    "agent.context.output_reserve_tokens": {
+        "title": "回答预留 tokens",
+        "type": "int",
+        "minimum": 0,
+    },
+    "agent.context.safety_margin_tokens": {
+        "title": "硬上限安全余量 tokens",
+        "type": "int",
+        "minimum": 0,
+    },
+    "agent.context.tool_output_max_tokens": {
+        "title": "工具输出削减预算 tokens",
+        "type": "int",
+        "minimum": 0,
+    },
+    "agent.context.tail_budget_tokens": {
+        "title": "尾部保留预算 tokens",
+        "type": "int",
+        "minimum": 0,
+    },
+    "agent.context.summary_input_ratio": {
+        "title": "摘要输入窗口比例",
+        "type": "float",
+        "minimum": 0.0,
+        "maximum": 1.0,
+    },
+    "agent.context.chunk_input_ratio": {
+        "title": "摘要分块窗口比例",
+        "type": "float",
+        "minimum": 0.0,
+        "maximum": 1.0,
+    },
+    "agent.context.max_summary_chunks": {
+        "title": "摘要最大分段数",
+        "type": "int",
+        "minimum": 1,
+    },
+    "agent.context.allow_fallback": {
+        "title": "允许确定性兜底",
+        "type": "bool",
+    },
+    "agent.context.summary_profile": {
+        "title": "摘要模型 Profile",
+        "type": "str",
     },
     # -- agent.tools ----------------------------------------------------
     "agent.tools.approval": {

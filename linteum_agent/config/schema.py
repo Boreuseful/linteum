@@ -24,6 +24,11 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, get_args, get_origin, get_type_hints
 
 from ..bus.event import INLINE_LIMIT
+from ..runtime.context import (
+    ContextPolicy,
+    resolve_output_reserve,
+    resolve_window_tokens,
+)
 from ..runtime.llm.config import (
     LLMConfig,
     PROVIDER_DEFAULTS,
@@ -121,10 +126,27 @@ class ContextSettings:
     """
 
     policy: str = "passthrough"          # passthrough | compacting
-    max_tokens: int = 120_000
+    max_tokens: int = 120_000            # explicit input budget; 0 = unset
     compact_to_tokens: int = 80_000
     keep_last_messages: int = 8
     max_summary_tokens: int = 4_000
+
+    # -- stage 1: decision ---------------------------------------------------
+    window_tokens: int = 0               # 0 = resolve via profile / host hook
+    trigger_ratio: float = 0.8
+    output_reserve_tokens: int = 0       # 0 = profile generation limit + 1024
+    safety_margin_tokens: int = 8_000
+
+    # -- stage 2: reduction / selection -------------------------------------
+    tool_output_max_tokens: int = 0      # 0 = reduction disabled
+    tail_budget_tokens: int = 0          # 0 = derive 16% of the window
+
+    # -- stage 4: summary ---------------------------------------------------
+    summary_input_ratio: float = 0.7
+    chunk_input_ratio: float = 0.6
+    max_summary_chunks: int = 16
+    allow_fallback: bool = True
+    summary_profile: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -778,6 +800,9 @@ def _check_llm(issues: list[Issue], key: str, llm: LLMConfig, *,
         _issue(issues, f"{key}.timeout", "E_CONFIG_RANGE", "timeout must be > 0")
     if llm.max_tokens <= 0:
         _issue(issues, f"{key}.max_tokens", "E_CONFIG_RANGE", "max_tokens must be > 0")
+    if llm.context_window < 0:
+        _issue(issues, f"{key}.context_window", "E_CONFIG_RANGE",
+               "context_window must be >= 0")
     if llm.temperature is not None and not 0.0 <= llm.temperature <= 2.0:
         _issue(issues, f"{key}.temperature", "E_CONFIG_RANGE",
                "temperature must be within [0, 2]")
@@ -792,7 +817,12 @@ def _check_llm(issues: list[Issue], key: str, llm: LLMConfig, *,
         )
 
 
-def validate_config(config: AppConfig, *, effective: bool = False) -> list[Issue]:
+def validate_config(
+    config: AppConfig,
+    *,
+    effective: bool = False,
+    window_resolver=None,
+) -> list[Issue]:
     """Return all validation findings (errors and warnings)."""
     issues: list[Issue] = []
 
@@ -832,25 +862,114 @@ def validate_config(config: AppConfig, *, effective: bool = False) -> list[Issue
     # request defaults; each entry gets its own adapter (Task 11).
 
     # -- agent.context --------------------------------------------------
+    # The schema reports friendly findings; ContextPolicy.__post_init__ is the
+    # authoritative validator (spec §18 #5).  Both must agree.
     ctx = config.agent.context
     if ctx.policy not in ("passthrough", "compacting"):
         _issue(issues, "agent.context.policy", "E_CONFIG_ENUM",
                f"unknown context policy {ctx.policy!r}")
     if ctx.max_tokens < 0:
         _issue(issues, "agent.context.max_tokens", "E_CONFIG_RANGE", "must be >= 0")
+    if ctx.window_tokens < 0:
+        _issue(issues, "agent.context.window_tokens", "E_CONFIG_RANGE", "must be >= 0")
+    if not 0 < ctx.trigger_ratio <= 1:
+        _issue(issues, "agent.context.trigger_ratio", "E_CONFIG_RANGE",
+               "must be within (0, 1]")
+    if ctx.output_reserve_tokens < 0:
+        _issue(issues, "agent.context.output_reserve_tokens", "E_CONFIG_RANGE",
+               "must be >= 0")
+    if ctx.safety_margin_tokens < 0:
+        _issue(issues, "agent.context.safety_margin_tokens", "E_CONFIG_RANGE",
+               "must be >= 0")
     if ctx.compact_to_tokens < 0:
         _issue(issues, "agent.context.compact_to_tokens", "E_CONFIG_RANGE", "must be >= 0")
-    if ctx.keep_last_messages < 1:
-        _issue(issues, "agent.context.keep_last_messages", "E_CONFIG_RANGE", "must be >= 1")
+    if ctx.keep_last_messages < 0:
+        _issue(issues, "agent.context.keep_last_messages", "E_CONFIG_RANGE", "must be >= 0")
     if ctx.max_summary_tokens < 1:
         _issue(issues, "agent.context.max_summary_tokens", "E_CONFIG_RANGE", "must be >= 1")
+    if ctx.tool_output_max_tokens and ctx.tool_output_max_tokens < 256:
+        _issue(issues, "agent.context.tool_output_max_tokens", "E_CONFIG_RANGE",
+               "must be 0 or >= 256")
+    if ctx.tail_budget_tokens < 0:
+        _issue(issues, "agent.context.tail_budget_tokens", "E_CONFIG_RANGE", "must be >= 0")
+    if not 0 < ctx.summary_input_ratio <= 1:
+        _issue(issues, "agent.context.summary_input_ratio", "E_CONFIG_RANGE",
+               "must be within (0, 1]")
+    if not 0 < ctx.chunk_input_ratio <= 1:
+        _issue(issues, "agent.context.chunk_input_ratio", "E_CONFIG_RANGE",
+               "must be within (0, 1]")
+    if ctx.max_summary_chunks < 1:
+        _issue(issues, "agent.context.max_summary_chunks", "E_CONFIG_RANGE", "must be >= 1")
+
+    profile = agent.profiles.get(agent.default_profile)
+    window_tokens = resolve_window_tokens(
+        ctx.window_tokens,
+        profile.context_window if profile is not None else 0,
+        resolver=window_resolver,
+        provider=profile.provider if profile is not None else "",
+        model=profile.model if profile is not None else "",
+    )
+    output_reserve = resolve_output_reserve(
+        ctx.output_reserve_tokens,
+        window_tokens,
+        profile.max_tokens if profile is not None else 0,
+    )
+    if window_tokens > 0 and output_reserve >= window_tokens:
+        _issue(issues, "agent.context.output_reserve_tokens", "E_CONFIG_RANGE",
+               "resolved output reserve must be < the resolved window_tokens")
+
+    # Cross-field relations are validated by constructing the authoritative
+    # value object; the schema only maps its ValueError to a friendly key
+    # (spec §18 #5).  Scalar findings above keep their per-field keys.
+    scalar_ok = (
+        ctx.max_tokens >= 0
+        and ctx.window_tokens >= 0
+        and 0 < ctx.trigger_ratio <= 1
+        and ctx.output_reserve_tokens >= 0
+        and ctx.safety_margin_tokens >= 0
+        and ctx.compact_to_tokens >= 0
+        and ctx.max_summary_tokens >= 1
+        and (ctx.tool_output_max_tokens == 0 or ctx.tool_output_max_tokens >= 256)
+        and ctx.tail_budget_tokens >= 0
+        and 0 < ctx.summary_input_ratio <= 1
+        and 0 < ctx.chunk_input_ratio <= 1
+        and ctx.max_summary_chunks >= 1
+    )
     if ctx.policy == "compacting":
-        if ctx.max_tokens <= 0:
-            _issue(issues, "agent.context.max_tokens", "E_CONFIG_RANGE",
-                   "compacting policy requires max_tokens > 0")
-        if ctx.max_tokens > 0 and ctx.compact_to_tokens >= ctx.max_tokens:
-            _issue(issues, "agent.context.compact_to_tokens", "E_CONFIG_RANGE",
-                   "compact_to_tokens must be < max_tokens")
+        if window_tokens <= 0 and ctx.max_tokens <= 0:
+            _issue(issues, "agent.context", "E_CONFIG",
+                   "compacting policy requires window_tokens or max_tokens > 0")
+        elif scalar_ok and not (
+            window_tokens > 0 and output_reserve >= window_tokens
+        ):
+            try:
+                ContextPolicy(
+                    max_tokens=ctx.max_tokens,
+                    compact_to_tokens=ctx.compact_to_tokens,
+                    keep_last_messages=ctx.keep_last_messages,
+                    max_summary_tokens=ctx.max_summary_tokens,
+                    window_tokens=window_tokens,
+                    trigger_ratio=ctx.trigger_ratio,
+                    output_reserve_tokens=output_reserve,
+                    safety_margin_tokens=ctx.safety_margin_tokens,
+                    tail_budget_tokens=ctx.tail_budget_tokens,
+                    tool_output_max_tokens=ctx.tool_output_max_tokens,
+                    summary_input_ratio=ctx.summary_input_ratio,
+                    chunk_input_ratio=ctx.chunk_input_ratio,
+                    max_summary_chunks=ctx.max_summary_chunks,
+                    allow_fallback=ctx.allow_fallback,
+                )
+            except ValueError as exc:
+                text = str(exc)
+                key = "agent.context"
+                for name in (
+                    "max_summary_tokens", "compact_to_tokens", "trigger_ratio",
+                    "output_reserve_tokens", "safety_margin_tokens",
+                ):
+                    if name in text:
+                        key = f"agent.context.{name}"
+                        break
+                _issue(issues, key, "E_CONFIG_RANGE", text)
 
     # -- agent.tools ----------------------------------------------------
     if config.agent.tools.approval not in ("ask", "allow", "deny"):

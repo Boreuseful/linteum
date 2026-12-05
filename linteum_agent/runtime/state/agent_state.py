@@ -23,7 +23,12 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ...bus.event import INLINE_LIMIT, Event
+from ..context import content_hash, estimate_content_tokens
 from . import phases
+
+#: Checkpoint schema version.  New snapshots carry it; older snapshots without
+#: the key are still loadable (compaction records default to ``schema=1``).
+STATE_SCHEMA_VERSION = 2
 
 #: Fixed reducer-side retention for terminal background tasks.  This is a
 #: **constant**, not host configuration, so replay is identical regardless of
@@ -152,6 +157,11 @@ class AgentState:
     # ── derived-context compaction records (full text stays in WAL/artifacts) ──
     compactions: list = field(default_factory=list)
     pending_compaction: Optional[dict] = None
+    #: Persistent tool-output reductions (compaction design §3.2).  Each record
+    #: replaces one ``tool`` message's content in every later derived view; the
+    #: original stays in ``messages`` / the WAL for audit.
+    reductions: list = field(default_factory=list)
+    pending_reduction: Optional[dict] = None
     last_context_digest: str = ""
 
     # -- transitions --------------------------------------------------------
@@ -264,6 +274,122 @@ class AgentState:
             problems.append(
                 f"COMPACTION: pending compaction while phase={self.phase!r}"
             )
+        reduction_indices: set = set()
+        for index, record in enumerate(self.reductions):
+            if not isinstance(record, dict):
+                problems.append(f"REDUCTION: record[{index}] is not a mapping")
+                continue
+            try:
+                message_index = int(record["message_index"])
+                original_tokens = int(record["original_tokens"])
+                tokens = int(record["tokens"])
+            except (KeyError, TypeError, ValueError):
+                problems.append(f"REDUCTION: record[{index}] is malformed")
+                continue
+            if message_index in reduction_indices:
+                problems.append(
+                    f"REDUCTION: duplicate record for message_index {message_index}"
+                )
+            reduction_indices.add(message_index)
+            for name in ("request_id", "original_hash", "reducer", "source_digest"):
+                value = record.get(name)
+                if not isinstance(value, str) or not value:
+                    problems.append(
+                        f"REDUCTION: record[{index}] {name} must be a non-empty string"
+                    )
+            if not 0 <= message_index < len(self.messages):
+                problems.append(
+                    f"REDUCTION: record[{index}] index {message_index} is out of range"
+                )
+            else:
+                message = self.messages[message_index]
+                if not isinstance(message, dict):
+                    problems.append(
+                        f"REDUCTION: record[{index}] targets a malformed message"
+                    )
+                else:
+                    if message.get("role") != "tool":
+                        problems.append(
+                            f"REDUCTION: record[{index}] targets a non-tool message"
+                        )
+                    if message.get("tool_call_id") != record.get("tool_call_id"):
+                        problems.append(
+                            f"REDUCTION: record[{index}] tool_call_id mismatch"
+                        )
+                    try:
+                        actual_hash = content_hash(message.get("content"))
+                    except Exception:  # noqa: BLE001 - state must stay JSON
+                        problems.append(
+                            f"REDUCTION: record[{index}] original content is not JSON"
+                        )
+                    else:
+                        if record.get("original_hash") != actual_hash:
+                            problems.append(
+                                f"REDUCTION: record[{index}] original_hash mismatch"
+                            )
+            content = record.get("content")
+            if not content:
+                problems.append(f"REDUCTION: record[{index}] has empty content")
+            if tokens >= original_tokens:
+                problems.append(
+                    f"REDUCTION: record[{index}] tokens {tokens} >= "
+                    f"original_tokens {original_tokens}"
+                )
+            try:
+                content_tokens = estimate_content_tokens(content)
+            except Exception:  # noqa: BLE001 - state must stay JSON
+                problems.append(
+                    f"REDUCTION: record[{index}] content is not JSON"
+                )
+            else:
+                if content_tokens != tokens:
+                    problems.append(
+                        f"REDUCTION: record[{index}] tokens do not match content"
+                    )
+        if self.pending_reduction is not None:
+            pending = self.pending_reduction
+            if not isinstance(pending, dict):
+                problems.append("REDUCTION: pending_reduction is not a mapping")
+            else:
+                required = (
+                    "request_id", "message_index", "tool_call_id",
+                    "original_hash", "original_tokens", "source_digest", "reason",
+                )
+                missing = [key for key in required if key not in pending]
+                if missing:
+                    problems.append(
+                        "REDUCTION: pending_reduction missing "
+                        + ", ".join(missing)
+                    )
+                if not isinstance(pending.get("request_id"), str) \
+                        or not pending.get("request_id"):
+                    problems.append(
+                        "REDUCTION: pending_reduction request_id is invalid"
+                    )
+                try:
+                    int(pending.get("message_index"))
+                except (TypeError, ValueError):
+                    problems.append(
+                        "REDUCTION: pending_reduction message_index is invalid"
+                    )
+                if not isinstance(pending.get("source_digest"), str):
+                    problems.append(
+                        "REDUCTION: pending_reduction source_digest is invalid"
+                    )
+                if pending.get("reason") not in (
+                    "pressure", "overflow", "manual", "model_switch",
+                ):
+                    problems.append(
+                        "REDUCTION: pending_reduction reason is invalid"
+                    )
+                if self.phase != phases.THINKING:
+                    problems.append(
+                        f"REDUCTION: pending reduction while phase={self.phase!r}"
+                    )
+            if self.pending_compaction is not None:
+                problems.append(
+                    "REDUCTION: pending reduction and compaction coexist"
+                )
         return problems
 
     def assert_invariants(self) -> None:
@@ -311,6 +437,7 @@ class AgentState:
     # -- (de)serialisation --------------------------------------------------
     def to_dict(self) -> dict:
         return {
+            "schema_version": STATE_SCHEMA_VERSION,
             "session_id": self.session_id,
             "trace_id": self.trace_id,
             "phase": self.phase,
@@ -341,11 +468,21 @@ class AgentState:
             "compactions": [dict(record) for record in self.compactions],
             "pending_compaction": dict(self.pending_compaction)
             if self.pending_compaction is not None else None,
+            "reductions": [dict(record) for record in self.reductions],
+            "pending_reduction": dict(self.pending_reduction)
+            if self.pending_reduction is not None else None,
             "last_context_digest": self.last_context_digest,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "AgentState":
+        # Old checkpoints predate the record schema; the legacy branch is read
+        # only and never written (spec §4.6).
+        compactions = []
+        for record in data.get("compactions", []):
+            item = dict(record)
+            item.setdefault("schema", 1)
+            compactions.append(item)
         return cls(
             session_id=data["session_id"],
             trace_id=data["trace_id"],
@@ -379,9 +516,12 @@ class AgentState:
             usd_used=float(data.get("usd_used", 0.0)),
             last_ts=float(data.get("last_ts", 0.0)),
             last_event_seq=int(data.get("last_event_seq", 0)),
-            compactions=list(data.get("compactions", [])),
+            compactions=compactions,
             pending_compaction=dict(data["pending_compaction"])
             if data.get("pending_compaction") is not None else None,
+            reductions=[dict(record) for record in data.get("reductions", [])],
+            pending_reduction=dict(data["pending_reduction"])
+            if data.get("pending_reduction") is not None else None,
             last_context_digest=data.get("last_context_digest", ""),
         )
 

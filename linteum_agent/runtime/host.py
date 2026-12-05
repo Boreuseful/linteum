@@ -64,7 +64,13 @@ from .background import (
     background_tool_schemas,
 )
 from .compaction import ContextCompactor
-from .context import CompactingContextBuilder, ContextPolicy, PassthroughContextBuilder
+from .context import (
+    CompactingContextBuilder,
+    ContextPolicy,
+    PassthroughContextBuilder,
+    resolve_output_reserve,
+    resolve_window_tokens,
+)
 from .interrupt import InterruptController
 from .llm.adapters import create_adapter
 from .llm.executor import LLMExecutor
@@ -87,6 +93,7 @@ from .modes.model import (
 from .modes.selection import resolve_mode
 from .modes.source import BuiltinModeSource, PluginModeSource
 from .observability.run_logger import RunLogger
+from .reduction import ContextReducer
 from .plugins.errors import (
     PluginConfigError,
     PluginManifestError,
@@ -290,15 +297,20 @@ class AgentHost:
         approvals: Optional[ApprovalGate] = None,
         sandbox: Optional[Sandbox] = None,
         context_compactor: Optional[ContextCompactor] = None,
+        context_reducer: Optional[ContextReducer] = None,
         interrupt_controller: Optional[InterruptController] = None,
         lease_manager: Optional[LeaseManager] = None,
         endpoint: Optional[str] = None,
         mode_sources: Optional[Sequence[ModeSource]] = None,
+        window_resolver=None,
     ) -> None:
         self.config_service = config_service
         self._static_config = config.config if isinstance(config, EffectiveConfig) else config
         self.lease_manager = lease_manager
         self.endpoint = endpoint
+        #: Optional ``(provider, model) -> window tokens`` capability hook; the
+        #: config and the profile declaration always win (spec §5.2).
+        self._window_resolver = window_resolver
         cfg = self._current_config()
 
         # -- storage --------------------------------------------------------
@@ -396,6 +408,9 @@ class AgentHost:
         if cfg.agent.background.enabled or cfg.agent.subagents.force_background:
             self._ensure_background_manager(cfg)
         self.compactor = context_compactor or ContextCompactor(
+            self.bus, artifacts=self.storage.artifacts
+        )
+        self.reducer = context_reducer or ContextReducer(
             self.bus, artifacts=self.storage.artifacts
         )
         self.interrupt_controller = interrupt_controller or InterruptController(
@@ -673,6 +688,7 @@ class AgentHost:
         *,
         system_prompt: str = "",
         environment_block: str = "",
+        window_resolver=None,
     ):
         blocks = tuple(
             block for block in (
@@ -680,20 +696,59 @@ class AgentHost:
             ) if block
         )
         ctx = cfg.agent.context
-        if ctx.policy == "compacting" and ctx.max_tokens > 0:
-            return CompactingContextBuilder(
+        builder = CompactingContextBuilder(
+            system_prompt=system_prompt or None,
+            system_blocks=blocks,
+        )
+        if ctx.policy != "compacting":
+            return PassthroughContextBuilder(
                 system_prompt=system_prompt or None,
                 system_blocks=blocks,
-            ), ContextPolicy(
+            ), None
+
+        # v1 prices the configured default profile; profile rebinding happens on
+        # the next session/mode assembly (spec §5.2).
+        profile = cfg.agent.profiles.get(cfg.agent.default_profile)
+        window_tokens = resolve_window_tokens(
+            ctx.window_tokens,
+            profile.context_window if profile is not None else 0,
+            resolver=window_resolver,
+            provider=profile.provider if profile is not None else "",
+            model=profile.model if profile is not None else "",
+        )
+        output_reserve = resolve_output_reserve(
+            ctx.output_reserve_tokens,
+            window_tokens,
+            profile.max_tokens if profile is not None else 0,
+        )
+        if window_tokens <= 0 and ctx.max_tokens <= 0:
+            raise ConfigError(
+                "compacting policy requires window_tokens or max_tokens > 0",
+                key="agent.context",
+                code="E_CONFIG",
+            )
+        try:
+            policy = ContextPolicy(
                 max_tokens=ctx.max_tokens,
                 compact_to_tokens=ctx.compact_to_tokens,
                 keep_last_messages=ctx.keep_last_messages,
                 max_summary_tokens=ctx.max_summary_tokens,
+                window_tokens=window_tokens,
+                trigger_ratio=ctx.trigger_ratio,
+                output_reserve_tokens=output_reserve,
+                safety_margin_tokens=ctx.safety_margin_tokens,
+                tail_budget_tokens=ctx.tail_budget_tokens,
+                tool_output_max_tokens=ctx.tool_output_max_tokens,
+                summary_input_ratio=ctx.summary_input_ratio,
+                chunk_input_ratio=ctx.chunk_input_ratio,
+                max_summary_chunks=ctx.max_summary_chunks,
+                allow_fallback=ctx.allow_fallback,
             )
-        return PassthroughContextBuilder(
-            system_prompt=system_prompt or None,
-            system_blocks=blocks,
-        ), None
+        except ValueError as exc:
+            raise ConfigError(
+                str(exc), key="agent.context", code="E_CONFIG_RANGE",
+            ) from exc
+        return builder, policy
 
     # -- modes --------------------------------------------------------------
     def _mode_sources(self, cfg: Optional[AppConfig] = None) -> tuple[ModeSource, ...]:
@@ -1212,6 +1267,7 @@ class AgentHost:
                 system_prompt=resolution.system_prompt,
                 environment_block=resolution.environment_block,
                 skill_index=resolution.filtered_skills.index_text,
+                window_resolver=self._window_resolver,
             )
             subagent_tools = resolution.subagent_tools
             schemas, background_tools, targets = self._compose_schemas(
@@ -1490,6 +1546,7 @@ class AgentHost:
                 with contextlib.suppress(Exception):
                     await result
         self.compactor.close()
+        self.reducer.close()
 
     async def __aenter__(self) -> "AgentHost":
         return await self.start()
@@ -2027,6 +2084,7 @@ class AgentHost:
                 system_prompt=resolution.system_prompt,
                 environment_block=resolution.environment_block,
                 skill_index=resolution.filtered_skills.index_text,
+                window_resolver=self._window_resolver,
             )
 
             current_digest = catalog.digest if catalog.entries else ""
@@ -2455,6 +2513,7 @@ class AgentHost:
 
             builder, policy = self._context_settings(
                 cfg, skill_index=skill_index, extra_blocks=system_blocks,
+                window_resolver=self._window_resolver,
             )
             child_budget = Budget(
                 tokens=budget.tokens,

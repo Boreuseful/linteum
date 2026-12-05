@@ -24,8 +24,17 @@ from typing import Optional, Sequence
 from ..bus.artifact import NullArtifactStore, hydrate_events
 from ..bus.errors import BusError, ErrorCode
 from ..bus.event import INLINE_LIMIT, Event, uuid7
-from .context import ContextBuilder, ContextPolicy, PassthroughContextBuilder, normalise_message
+from .context import (
+    ContextBuilder,
+    ContextPolicy,
+    PassthroughContextBuilder,
+    content_hash,
+    decide,
+    estimate_content_tokens,
+    select_range,
+)
 from .errors import ErrorSource, error_info
+from .reduction import has_reducible_text
 from .state import AgentState, Budget, phases
 from .state.checkpoint import Checkpointer
 
@@ -120,14 +129,28 @@ class Agent:
         #: re-entrant).  A host that already provides its own lane can opt out.
         self._serialize = serialize
         self._reducer_lock = asyncio.Lock()
+        #: Per-request-cycle suppression marks (spec §7.4).  Transient by
+        #: design: they never enter state, checkpoints or the WAL, and replay
+        #: neither reads nor writes them.
+        self._reduction_attempted = False
+        self._compaction_failed_this_cycle = False
+        self._manual_cycle = False
+        self._manual_decision = None
+        self._overflow_origin: Optional[dict] = None
+        self._overflow_recovery_used = False
         #: Live subscriptions; ``close()`` removes them (needed for session
         #: eviction / host shutdown — the bus otherwise keeps the agent alive).
         self._unsubs: list = []
-        if context_policy is not None and context_policy.enabled \
-                and not hasattr(self.ctx_builder, "next_compaction"):
-            raise ValueError(
-                "context_policy requires a ContextBuilder with next_compaction()"
-            )
+        if context_policy is not None and context_policy.enabled:
+            missing = [
+                name for name in ("view_message", "render_prefix")
+                if not hasattr(self.ctx_builder, name)
+            ]
+            if missing:
+                raise ValueError(
+                    "context_policy requires a ContextBuilder with "
+                    + " / ".join(missing)
+                )
         self._schemas_provider = schemas          # callable -> list[dict] (ToolRegistry.schemas)
         self._static_schemas = tuple(tools_schema)
         if auto_subscribe:
@@ -159,6 +182,9 @@ class Agent:
             ("approval.granted", self.on_approval),
             ("agent.resumed", self.on_resumed),
             ("context.compaction.applied", self.on_compaction_applied),
+            # Persistent tool-output reductions (spec §8.3).
+            ("context.reduction.applied", self.on_reduction_applied),
+            ("context.reduction.failed", self.on_reduction_failed),
             ("system.plugin.loaded", self.on_tools_changed),
             ("system.plugin.unloaded", self.on_tools_changed),
             # async ReAct: the Agent pairs start/stop/list calls and reduces
@@ -219,6 +245,7 @@ class Agent:
                 self.state.phase != phases.IDLE
                 or self.state.pending
                 or self.state.pending_compaction is not None
+                or self.state.pending_reduction is not None
                 or self.state.interrupt_pending
             ):
                 raise AgentBusy(
@@ -233,15 +260,16 @@ class Agent:
                 self.context_policy
                 if context_policy is _UNSET else context_policy
             )
-            if (
-                new_policy is not None
-                and getattr(new_policy, "enabled", False)
-                and not hasattr(new_builder, "next_compaction")
-            ):
-                raise ValueError(
-                    "context_policy requires a ContextBuilder with "
-                    "next_compaction()"
-                )
+            if new_policy is not None and getattr(new_policy, "enabled", False):
+                missing = [
+                    name for name in ("view_message", "render_prefix")
+                    if not hasattr(new_builder, name)
+                ]
+                if missing:
+                    raise ValueError(
+                        "context_policy requires a ContextBuilder with "
+                        + " / ".join(missing)
+                    )
 
             if commit is not None:
                 result = commit()
@@ -289,7 +317,15 @@ class Agent:
         self.state.observe(ev)
         message = {"role": "user", "content": ev.payload.get("text", "")}
         if self.state.phase == phases.IDLE:
-            self.state.pending_compaction = None  # a new turn supersedes compaction
+            self._reset_turn_marks()
+            # A new turn supersedes an unfinished context-prepare transaction
+            # and any correlation with the previous request.  Without this, a
+            # late completion for the old request could be accepted while a
+            # reduction defers publishing the new one (spec §7.6).
+            self.state.pending_compaction = None
+            self.state.pending_reduction = None
+            self.state.inflight_request_id = None
+            self.state.interrupt_pending = False
             self.state.messages.append(message)
             self.state.set_phase(phases.THINKING)
             self._tick()
@@ -373,8 +409,10 @@ class Agent:
         if not self._mine(ev):
             return
         interrupted = bool(ev.payload.get("interrupted"))
-        # correlation: only the completion of the request we are waiting on is live
-        if self.state.inflight_request_id is not None and ev.cause_id != self.state.inflight_request_id:
+        # Correlation: only the completion of the request we are waiting on is
+        # live.  ``None`` means "no outstanding request", not a wildcard — a
+        # new turn may be waiting on a reduction before it publishes.
+        if ev.cause_id != self.state.inflight_request_id:
             return
         if not interrupted and self.state.interrupt_pending:
             interrupted = True  # fallback: no cancel wiring, tag the late completion anyway
@@ -420,6 +458,7 @@ class Agent:
             self._flush_inbox()                             # T5: never leave inbox behind
             if phases.can_transition(self.state.phase, phases.IDLE):
                 self.state.set_phase(phases.IDLE)
+            self._reset_turn_marks()
             self._tick()
             return
 
@@ -433,6 +472,7 @@ class Agent:
                 await self._intent("llm.request", ev)
                 return
             self.state.set_phase(phases.IDLE)  # thinking -> idle
+            self._reset_turn_marks()
             self._tick()
             await self._publish(ev.child(
                 "agent.completed", self._completed_payload(),
@@ -639,24 +679,52 @@ class Agent:
     async def on_llm_failed(self, ev: Event) -> None:
         if not self._mine(ev):
             return
-        if self.state.inflight_request_id is not None and ev.cause_id != self.state.inflight_request_id:
-            return  # failure of a superseded request
+        if ev.cause_id != self.state.inflight_request_id:
+            return  # failure of a superseded request (or none outstanding)
         if self.state.phase != phases.THINKING:
             return  # late failure for a round that is no longer live (§16.3)
         self.state.observe(ev)
-        self._flush_inbox()  # T5: an error path still returns to idle cleanly
-        if phases.can_transition(self.state.phase, phases.IDLE):
-            self.state.set_phase(phases.IDLE)
-        self._tick()
-        payload = {
-            "round": self.state.round,
-            "finish": "error",
-            "code": ev.payload.get("code"),
-            **self._background_summary(),
+        code = ev.payload.get("code")
+        if code != "E_CONTEXT_OVERFLOW":
+            await self._end_round_with_error(
+                ev, code=code, detail=ev.payload.get("error_info"),
+            )
+            return
+
+        # Overflow is a recovery path, not a retry: one forced compaction and
+        # one new request per turn (spec §7.6).  Replay reduces only recorded
+        # facts, so it never decides or calls the builder here (P9).
+        if self._replaying:
+            return
+        if self._overflow_recovery_used:
+            await self._end_round_with_error(
+                ev, code=code, detail=ev.payload.get("error_info"),
+            )
+            return
+        policy = self.context_policy
+        if policy is None or not policy.enabled:
+            await self._end_round_with_error(
+                ev, code=code, detail=ev.payload.get("error_info"),
+            )
+            return
+
+        self._overflow_recovery_used = True
+        self._overflow_origin = {
+            "code": code,
+            "error_info": ev.payload.get("error_info"),
+            "request_id": self.state.inflight_request_id,
         }
-        if ev.payload.get("error_info") is not None:   # carry structured detail through
-            payload["error_info"] = ev.payload["error_info"]
-        await self._publish(ev.child("agent.completed", payload))
+        # Stay THINKING: the replacement must land before this round continues.
+        built = await self._build_plan(ev)
+        if built is None:
+            return  # _build_plan preserved the original provider error
+        plan, plan_tokens = built
+        self._overflow_origin["context_digest"] = plan.digest
+        self._overflow_origin["estimated_tokens"] = plan_tokens
+        decision = decide(plan_tokens, policy, reason="overflow", force=True)
+        await self._prepare_compaction(
+            ev, plan, decision, inbox_flushed=False,
+        )
 
     async def on_interrupt(self, ev: Event) -> None:
         if not self._mine(ev):
@@ -713,14 +781,45 @@ class Agent:
                     "requested_by": "agent",
                 }))
 
+        # An in-flight context-prepare transaction must leave a terminal fact,
+        # otherwise a late reducer result would be live-ignored but replayed
+        # (spec §13.2 / T13).
+        if self.state.pending_reduction is not None:
+            pending = self.state.pending_reduction
+            info = error_info(
+                "E_CANCELLED",
+                source=ErrorSource.AGENT.value,
+                location="linteum_agent.runtime.agent.Agent.on_interrupt",
+                message="context reduction cancelled by user interrupt",
+                enters_history=False,
+            ).to_dict()
+            # The envelope contract points terminators at the ``requested``
+            # event, not at the interrupt that cancelled it (spec §3.1).
+            await self._publish(Event.create(
+                "context.reduction.failed",
+                {
+                    "request_id": pending.get("request_id", ""),
+                    "message_index": pending.get("message_index", -1),
+                    "tool_call_id": pending.get("tool_call_id"),
+                    "stage": "cancel",
+                    "code": "E_CANCELLED",
+                    "error_info": info,
+                    "retryable": False,
+                    "view_changed": False,
+                },
+                session_id=self.session_id,
+                trace_id=self.state.trace_id,
+                cause_id=pending.get("request_id"),
+            ))
+
         self.state.pending.clear()
         self.state.pending_subagents.clear()
         self.state.pending_background.clear()
         self.state.promote_pending.clear()
-        self.state.pending_compaction = None
         self._flush_inbox()  # T5: idle implies an empty step inbox
         if phases.can_transition(self.state.phase, phases.IDLE):
             self.state.set_phase(phases.IDLE)
+        self._reset_turn_marks()
         self._tick()
 
     async def on_compaction_applied(self, ev: Event) -> None:
@@ -1255,55 +1354,646 @@ class Agent:
         self._flush_inbox()
         if had_inbox:
             self._tick()  # the flush is a state change; keep version/seq aligned
-        tools = self.tools_schema
-        plan = await self.ctx_builder.build(self.state, ev=parent, tools=tools)
+        built = await self._build_plan(parent)
+        if built is None:
+            return
+        plan, plan_tokens = built
 
         policy = self.context_policy
-        if policy is not None and policy.enabled and plan.estimated_tokens() > policy.max_tokens:
-            if self.state.pending_compaction is not None:
-                return
-            choose = getattr(self.ctx_builder, "next_compaction", None)
-            compacted = choose(self.state, plan, policy) if choose is not None else None
-            if not compacted:
-                await self._context_overflow(parent, plan)
-                return
-            messages = [
-                normalise_message(message)
-                for message in self.state.messages[compacted.from_index:compacted.to_index]
-            ]
-            request = parent.child("context.compaction.requested", {
-                "from_index": compacted.from_index,
-                "to_index": compacted.to_index,
-                "source_digest": plan.digest,
-                "target_tokens": policy.max_summary_tokens,
-                "messages": messages,
-            })
-            self.state.pending_compaction = {
-                "from_index": compacted.from_index,
-                "to_index": compacted.to_index,
-                "source_digest": plan.digest,
-            }
-            self._tick()
-            try:
-                await self._publish(request)
-            except BusError as exc:
-                self.state.pending_compaction = None
-                await self._context_overflow(parent, plan, code=exc.code,
-                                             message=str(exc))
+        if policy is None or not policy.enabled:
+            await self._publish_request(parent, plan, etype)
             return
+        # The decision must happen before ``llm.request`` is published: once it
+        # is, the message list is a WAL fact and compaction can only affect the
+        # next request (spec §7.1 / P2).
+        decision = decide(plan_tokens, policy, reason="pressure")
+        if decision.kind == "none":
+            await self._publish_request(parent, plan, etype)
+            return
+        if (
+            self.state.pending_compaction is not None
+            or self.state.pending_reduction is not None
+        ):
+            return  # one context-prepare transaction per session
+        await self._prepare_compaction(
+            parent, plan, decision, inbox_flushed=True,
+        )
 
+    async def _build_plan(self, parent: Event):
+        """Build and price the current view; a failure becomes a WAL fact.
+
+        Both ``build`` and the pricing call can fail on malformed state.  The
+        failure must end the round visibly (spec §7.5); during overflow
+        recovery it must preserve the provider's original error (§7.6).
+        """
+        try:
+            plan = await self.ctx_builder.build(
+                self.state, ev=parent, tools=self.tools_schema,
+            )
+            return plan, plan.estimated_tokens()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - unpriceable state is data
+            if self._overflow_origin is not None:
+                await self._finish_overflow_failure(parent)
+            else:
+                await self._context_unpriceable(parent, exc)
+            return None
+
+    async def _publish_request(
+        self, parent: Event, plan, etype: str, *, inbox_flushed: bool = True,
+    ) -> None:
+        """Publish the current envelope and start a fresh attempt cycle.
+
+        ``inbox_flushed`` records whether the rendered plan already includes
+        ``step_inbox``.  Recovery requests deliberately publish without
+        flushing (spec §7.6), so replay must know which rule applied; older
+        WAL entries default to the historical "flushed" behaviour.
+        """
         request = parent.child(etype, {
             "context_digest": plan.digest,
             "messages": plan.to_provider_messages(),
-            "tools": list(tools),
+            "tools": list(plan.tools),
             "round": self.state.round,
             "model": self.model,
+            "inbox_flushed": bool(inbox_flushed),
         })
         # a new request supersedes any prior one: correlate completions by cause id
         self.state.inflight_request_id = request.id
         self.state.last_context_digest = plan.digest
         self.state.interrupt_pending = False
         await self._publish(request)
+        self._reset_cycle_marks()
+
+    async def _prepare_compaction(
+        self, parent: Event, plan, decision, *, inbox_flushed: bool,
+    ) -> None:
+        """Stage two: reduce, rebuild, then select a range (spec §7.2).
+
+        ``inbox_flushed`` is carried through to every request this method
+        publishes so replay can reproduce the live flush decision exactly.
+        """
+        if self._compaction_failed_this_cycle:
+            await self._skip_new_compaction(
+                parent, plan, decision, inbox_flushed=inbox_flushed,
+            )
+            return
+
+        # A. deterministic reduction: one attempt per request cycle.  The
+        # result arrives as ``context.reduction.applied|failed`` and re-enters
+        # this method through ``_after_reduction``.
+        policy = self.context_policy
+        if (
+            decision.kind in ("wanted", "forced")
+            and policy is not None
+            and policy.tool_output_max_tokens > 0
+            and not self._reduction_attempted
+        ):
+            candidate = self._pick_reduction_candidate(plan)
+            if candidate is not None:
+                self._reduction_attempted = True
+                if await self._request_reduction(
+                    parent, plan, candidate, decision.reason,
+                    inbox_flushed=inbox_flushed,
+                ):
+                    return
+
+        # B. rebuild: recorded reductions are applied by the builder.
+        built = await self._build_plan(parent)
+        if built is None:
+            return
+        plan, plan_tokens = built
+
+        # C. did reduction (or the rebuild) make the envelope cheap enough?
+        if decision.reason == "pressure" and plan_tokens <= decision.trigger_tokens:
+            await self._publish_request(
+                parent, plan, "llm.request", inbox_flushed=inbox_flushed,
+            )
+            return
+        if (
+            decision.reason == "overflow"
+            and plan_tokens <= decision.hard_limit_tokens
+        ):
+            origin = self._overflow_origin or {}
+            origin_tokens = origin.get("estimated_tokens")
+            # Retry only after a replacement actually landed and shrank the
+            # view (design §2.2.3); resending an unchanged over-limit payload
+            # would just consume the one recovery.
+            if (
+                origin_tokens is not None
+                and plan_tokens < origin_tokens
+                and plan.digest != origin.get("context_digest")
+            ):
+                await self._retry_after_overflow(
+                    parent, plan, inbox_flushed=inbox_flushed,
+                )
+            else:
+                await self._finish_overflow_failure(parent)
+            return
+
+        # D. select a safe, worthwhile range (pure; no WAL write).
+        try:
+            selection = select_range(
+                self.state, plan_tokens, self.context_policy, decision,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - malformed state is a fact
+            if self._overflow_origin is not None:
+                await self._finish_overflow_failure(parent)
+            else:
+                await self._context_unpriceable(parent, exc)
+            return
+        if selection is None:
+            await self._compaction_prepare_failed(
+                parent, plan, decision, inbox_flushed=inbox_flushed,
+            )
+            return
+        await self._start_compaction(
+            parent, plan, selection, decision, inbox_flushed=inbox_flushed,
+        )
+
+    async def _start_compaction(
+        self, parent, plan, selection, decision, *, inbox_flushed: bool,
+    ) -> None:
+        """Transaction start (M4).  This slice stops at a valid selection."""
+        await self._compaction_prepare_failed(
+            parent, plan, decision, inbox_flushed=inbox_flushed,
+        )
+
+    # -- tool-output reduction transaction (spec §8.3) ---------------------
+    def _pick_reduction_candidate(self, plan) -> Optional[dict]:
+        """The largest over-budget tool message with no record; ties -> lowest."""
+        del plan  # the candidate scan is a pure function of state
+        policy = self.context_policy
+        if policy is None or policy.tool_output_max_tokens <= 0:
+            return None
+        recorded: set = set()
+        for record in self.state.reductions:
+            if not isinstance(record, dict):
+                continue
+            try:
+                recorded.add(int(record["message_index"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        # Only visible tool messages may be reduced; a checkpoint-covered
+        # range is not rendered, so trimming it would waste the one attempt
+        # (design §3.2).
+        last_to = 0
+        if self.state.compactions:
+            try:
+                last_to = int(self.state.compactions[-1]["to_index"])
+            except (KeyError, TypeError, ValueError):
+                last_to = 0
+        best: Optional[dict] = None
+        best_key = None
+        for index, message in enumerate(self.state.messages):
+            if index < last_to or index in recorded:
+                continue
+            if message.get("role") != "tool":
+                continue
+            content = message.get("content")
+            if not has_reducible_text(content):
+                continue
+            tokens = estimate_content_tokens(content)
+            if tokens <= policy.tool_output_max_tokens:
+                continue
+            key = (-tokens, index)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = {
+                    "message_index": index,
+                    "tool_call_id": message.get("tool_call_id"),
+                    "content": content,
+                    "original_tokens": tokens,
+                }
+        return best
+
+    async def _request_reduction(
+        self, parent: Event, plan, candidate: dict, reason: str, *,
+        inbox_flushed: bool,
+    ) -> bool:
+        """Publish one reduction request and install its lock (spec §8.3)."""
+        policy = self.context_policy
+        content = candidate["content"]
+        request = Event.create(
+            "context.reduction.requested",
+            {
+                "message_index": candidate["message_index"],
+                "tool_call_id": candidate["tool_call_id"],
+                "content": content,
+                "original_hash": content_hash(content),
+                "original_tokens": candidate["original_tokens"],
+                "target_tokens": (
+                    policy.tool_output_max_tokens if policy is not None else 0
+                ),
+                "source_digest": plan.digest,
+                "reason": reason,
+                "inbox_flushed": bool(inbox_flushed),
+            },
+            session_id=self.session_id,
+            trace_id=self.state.trace_id,
+            cause_id=parent.id if parent is not None else None,
+        )
+        self.state.pending_reduction = {
+            "request_id": request.id,
+            "message_index": candidate["message_index"],
+            "tool_call_id": candidate["tool_call_id"],
+            "original_hash": content_hash(content),
+            "original_tokens": candidate["original_tokens"],
+            "source_digest": plan.digest,
+            "reason": reason,
+        }
+        self.state.interrupt_pending = False
+        self._tick()
+        try:
+            await self._publish(request)
+        except asyncio.CancelledError:
+            self.state.pending_reduction = None
+            raise
+        except BusError:
+            self.state.pending_reduction = None
+            self._tick()
+            return False
+        return True
+
+    async def on_reduction_applied(self, ev: Event) -> None:
+        """Validate and record a reduction terminal (live, late or replay)."""
+        if not self._mine(ev):
+            return
+        self.state.observe(ev)
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        message_index = self._payload_index(payload)
+        request_id = payload.get("request_id") or ev.cause_id or ev.id
+        pending = self.state.pending_reduction
+
+        if pending is None:
+            # Late, duplicate or replay fact: apply only when it still matches
+            # the current original and no record exists (spec §8.4).
+            if self._reduction_recorded(request_id, message_index):
+                return
+            if not self._valid_reduction(payload, message_index, pending=None):
+                return
+            self._apply_reduction(payload, request_id)
+            self._tick()
+            return
+
+        if request_id != pending.get("request_id"):
+            return  # belongs to another transaction; leave the lock alone
+        if not self._valid_reduction(payload, message_index, pending=pending):
+            self.state.pending_reduction = None
+            self._tick()
+            await self._publish_reduction_failed(
+                ev, pending, stage="validate",
+                code="E_CONTEXT_REDUCTION_INVALID",
+                message="reduction result failed validation",
+            )
+            await self._after_reduction(ev)
+            return
+        if self._reduction_recorded(request_id, message_index):
+            # The persistent fact already exists; this transaction cannot add
+            # another record for the index, so release the lock and continue.
+            self.state.pending_reduction = None
+            self._tick()
+            await self._after_reduction(ev)
+            return
+        self._apply_reduction(payload, request_id)
+        self.state.pending_reduction = None
+        self._tick()
+        await self._after_reduction(ev)
+
+    async def on_reduction_failed(self, ev: Event) -> None:
+        """Clear the lock for the matching transaction and continue the flow."""
+        if not self._mine(ev):
+            return
+        self.state.observe(ev)
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        request_id = payload.get("request_id") or ev.cause_id
+        pending = self.state.pending_reduction
+        if pending is None or request_id != pending.get("request_id"):
+            return  # terminal for an unknown/other transaction
+        self.state.pending_reduction = None
+        self._tick()
+        if self._replaying:
+            return
+        emit = getattr(self.bus, "emit_log", None)
+        if emit is not None:
+            emit({
+                "kind": "context.reduction",
+                "level": "warning",
+                "msg": "context reduction failed",
+                "session_id": self.session_id,
+                "request_id": pending.get("request_id", ""),
+                "message_index": pending.get("message_index", -1),
+                "stage": payload.get("stage", ""),
+                "code": payload.get("code", ""),
+                "reason": pending.get("reason", ""),
+            })
+        await self._after_reduction(ev)
+
+    async def _after_reduction(self, ev: Event) -> None:
+        """Continue the interrupted flow: manual, overflow, or a new intent."""
+        if self._replaying or self.state.phase != phases.THINKING:
+            return
+        policy = self.context_policy
+        if self._manual_cycle and self._manual_decision is not None:
+            built = await self._build_plan(ev)
+            if built is None:
+                return
+            plan, _ = built
+            await self._prepare_compaction(
+                ev, plan, self._manual_decision, inbox_flushed=False,
+            )
+            return
+        if self._overflow_origin is not None and policy is not None and policy.enabled:
+            built = await self._build_plan(ev)
+            if built is None:
+                return
+            plan, plan_tokens = built
+            decision = decide(
+                plan_tokens, policy, reason="overflow", force=True,
+            )
+            await self._prepare_compaction(
+                ev, plan, decision, inbox_flushed=False,
+            )
+            return
+        await self._intent("llm.request", ev)
+
+    def _valid_reduction(self, payload: dict, message_index: int, *, pending) -> bool:
+        """Shared live/replay validation of one ``applied`` payload (§8.3)."""
+        if message_index < 0 or message_index >= len(self.state.messages):
+            return False
+        message = self.state.messages[message_index]
+        if message.get("role") != "tool":
+            return False
+        tool_call_id = payload.get("tool_call_id")
+        if message.get("tool_call_id") != tool_call_id:
+            return False
+        if payload.get("original_hash") != content_hash(message.get("content")):
+            return False
+        content = payload.get("content")
+        if not content:
+            return False
+        try:
+            tokens = int(payload.get("tokens", -1))
+            original_tokens = int(payload.get("original_tokens", -1))
+        except (TypeError, ValueError):
+            return False
+        if tokens < 0 or tokens >= original_tokens:
+            return False
+        if estimate_content_tokens(content) != tokens:
+            return False
+        if pending is not None:
+            if message_index != pending.get("message_index"):
+                return False
+            if tool_call_id != pending.get("tool_call_id"):
+                return False
+            if payload.get("original_hash") != pending.get("original_hash"):
+                return False
+            if original_tokens != pending.get("original_tokens"):
+                return False
+            if payload.get("source_digest") != pending.get("source_digest"):
+                return False
+        return True
+
+    def _reduction_recorded(self, request_id: str, message_index: int) -> bool:
+        for record in self.state.reductions:
+            if not isinstance(record, dict):
+                continue
+            if record.get("request_id") == request_id:
+                return True
+            try:
+                if int(record.get("message_index", -1)) == message_index:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
+    def _apply_reduction(self, payload: dict, request_id: str) -> None:
+        self.state.reductions.append({
+            "request_id": request_id,
+            "message_index": int(payload["message_index"]),
+            "tool_call_id": payload.get("tool_call_id"),
+            "original_hash": payload.get("original_hash", ""),
+            "original_tokens": int(payload.get("original_tokens", 0)),
+            "tokens": int(payload.get("tokens", 0)),
+            "content": payload.get("content"),
+            "source_digest": payload.get("source_digest", ""),
+            "reducer": payload.get("reducer") or "deterministic",
+        })
+
+    async def _publish_reduction_failed(
+        self, parent: Event, pending: dict, *, stage: str, code: str, message: str,
+    ) -> None:
+        info = error_info(
+            code,
+            source=ErrorSource.CONTEXT.value,
+            location="linteum_agent.runtime.agent.Agent.on_reduction_applied",
+            message=message,
+            retryable=False,
+            enters_history=False,
+        ).to_dict()
+        await self._publish(Event.create(
+            "context.reduction.failed",
+            {
+                "request_id": pending.get("request_id", ""),
+                "message_index": pending.get("message_index", -1),
+                "tool_call_id": pending.get("tool_call_id"),
+                "stage": stage,
+                "code": code,
+                "error_info": info,
+                "retryable": False,
+                "view_changed": False,
+            },
+            session_id=self.session_id,
+            trace_id=self.state.trace_id,
+            cause_id=pending.get("request_id"),
+        ))
+
+    @staticmethod
+    def _payload_index(payload: dict) -> int:
+        try:
+            return int(payload.get("message_index", -1))
+        except (TypeError, ValueError):
+            return -1
+
+    def _replay_reduction_lock(self, ev: Event) -> None:
+        """Rebuild the live ``pending_reduction`` from a replayed request.
+
+        Live validation against the lock is what makes a divergent reducer
+        result visible; replay must follow the same branch, otherwise a result
+        rejected live would be applied on replay (K10).
+        """
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        if payload.get("inbox_flushed", True):
+            self._flush_inbox()
+        message_index = self._payload_index(payload)
+        if message_index < 0:
+            return
+        try:
+            original_tokens = int(payload.get("original_tokens", 0))
+        except (TypeError, ValueError):
+            return
+        self.state.pending_reduction = {
+            "request_id": ev.id,
+            "message_index": message_index,
+            "tool_call_id": payload.get("tool_call_id"),
+            "original_hash": payload.get("original_hash"),
+            "original_tokens": original_tokens,
+            "source_digest": payload.get("source_digest", ""),
+            "reason": payload.get("reason", ""),
+        }
+
+    async def _skip_new_compaction(
+        self, parent: Event, plan, decision, *, inbox_flushed: bool,
+    ) -> None:
+        """A failure already happened this cycle: never start a second one."""
+        plan_tokens = plan.estimated_tokens()
+        if decision.reason == "manual":
+            self._manual_cycle = False
+            self._manual_decision = None
+            self._flush_inbox()
+            if phases.can_transition(self.state.phase, phases.IDLE):
+                self.state.set_phase(phases.IDLE)
+            self._tick()
+            return
+        if decision.reason == "overflow":
+            await self._finish_overflow_failure(parent)
+            return
+        if plan_tokens <= decision.hard_limit_tokens:
+            await self._publish_request(
+                parent, plan, "llm.request", inbox_flushed=inbox_flushed,
+            )
+        else:
+            await self._context_overflow(
+                parent, plan,
+                message="context exceeds the hard limit after a failed compaction",
+            )
+
+    async def _compaction_prepare_failed(
+        self, parent: Event, plan, decision, *, code: str = "", message: str = "",
+        inbox_flushed: bool = True,
+    ) -> None:
+        """No safe range (or no transaction): apply §7.5 failure semantics."""
+        plan_tokens = plan.estimated_tokens()
+        if decision.reason == "manual":
+            self._manual_cycle = False
+            self._manual_decision = None
+            self._flush_inbox()
+            if phases.can_transition(self.state.phase, phases.IDLE):
+                self.state.set_phase(phases.IDLE)
+            self._tick()
+            self._warn_context(
+                decision, plan_tokens, code or "E_CONTEXT_COMPACTION_NO_RANGE",
+            )
+            return
+        if decision.reason == "overflow":
+            # Never overwrite the provider's original code / error_info.
+            await self._finish_overflow_failure(parent)
+            return
+        self._warn_context(
+            decision, plan_tokens, code or "E_CONTEXT_COMPACTION_NO_RANGE",
+        )
+        if plan_tokens <= decision.hard_limit_tokens:
+            await self._publish_request(
+                parent, plan, "llm.request", inbox_flushed=inbox_flushed,
+            )
+        else:
+            await self._context_overflow(
+                parent, plan, code="E_CONTEXT_OVERFLOW",
+                message=message or "context exceeds hard limit with no safe range",
+            )
+
+    def _warn_context(self, decision, plan_tokens: int, code: str) -> None:
+        """Observability only: a warning is never a WAL fact (spec §7.5)."""
+        emit = getattr(self.bus, "emit_log", None)
+        if emit is None:
+            return
+        emit({
+            "kind": "context.compaction",
+            "level": "warning",
+            "msg": "context compaction skipped/failed",
+            "session_id": self.session_id,
+            "reason": decision.reason,
+            "estimated_tokens": plan_tokens,
+            "trigger_tokens": decision.trigger_tokens,
+            "hard_limit_tokens": decision.hard_limit_tokens,
+            "code": code,
+        })
+
+    async def _context_unpriceable(self, parent: Event, exc: Exception) -> None:
+        """A state the builder cannot price ends the round visibly (§7.5)."""
+        self._flush_inbox()
+        if phases.can_transition(self.state.phase, phases.IDLE):
+            self.state.set_phase(phases.IDLE)
+        self._reset_turn_marks()
+        self._tick()
+        info = error_info(
+            "E_INTERNAL",
+            source=ErrorSource.AGENT.value,
+            location="linteum_agent.runtime.agent.Agent._intent",
+            message=f"context could not be priced: {exc}",
+            exc=exc,
+            enters_history=False,
+        ).to_dict()
+        await self._publish(parent.child("agent.completed", {
+            "round": self.state.round,
+            "finish": "error",
+            "code": "E_INTERNAL",
+            "error_info": info,
+            **self._background_summary(),
+        }))
+
+    async def _retry_after_overflow(
+        self, parent: Event, plan, *, inbox_flushed: bool,
+    ) -> None:
+        """Publish exactly one fresh request after a successful recovery."""
+        await self._publish_request(
+            parent, plan, "llm.request", inbox_flushed=inbox_flushed,
+        )
+        self._overflow_origin = None
+
+    async def _finish_overflow_failure(self, parent: Event) -> None:
+        """End the round with the provider's original overflow fact."""
+        origin = self._overflow_origin or {}
+        code = origin.get("code") or "E_CONTEXT_OVERFLOW"
+        detail = origin.get("error_info")
+        await self._end_round_with_error(parent, code=code, detail=detail)
+
+    async def _end_round_with_error(
+        self, parent: Event, *, code, detail=None,
+    ) -> None:
+        self._flush_inbox()  # T5: an error path still returns to idle cleanly
+        if phases.can_transition(self.state.phase, phases.IDLE):
+            self.state.set_phase(phases.IDLE)
+        self._reset_turn_marks()
+        self._tick()
+        payload = {
+            "round": self.state.round,
+            "finish": "error",
+            "code": code,
+            **self._background_summary(),
+        }
+        if detail is not None:   # carry structured detail through
+            payload["error_info"] = detail
+        await self._publish(parent.child("agent.completed", payload))
+
+    def _reset_cycle_marks(self) -> None:
+        """Reset suppression that is scoped to one ``llm.request`` cycle."""
+        self._reduction_attempted = False
+        self._compaction_failed_this_cycle = False
+
+    def _reset_turn_marks(self) -> None:
+        """Reset every transient mark at a turn boundary (spec §7.4 / §9.4)."""
+        self._reset_cycle_marks()
+        self._manual_cycle = False
+        self._manual_decision = None
+        self._overflow_origin = None
+        self._overflow_recovery_used = False
+        # An idle session must never retain a context-prepare lock; a leaked
+        # lock would let a late reducer terminal resume a finished turn.
+        self.state.pending_compaction = None
+        self.state.pending_reduction = None
 
     async def _context_overflow(self, parent: Event, plan, *,
                                 code: str = "E_CONTEXT_OVERFLOW",
@@ -1311,6 +2001,7 @@ class Agent:
         self._flush_inbox()  # T5: this path returns the session to idle
         if phases.can_transition(self.state.phase, phases.IDLE):
             self.state.set_phase(phases.IDLE)
+        self._reset_turn_marks()
         self._tick()
         info = error_info(
             code,
@@ -1372,6 +2063,10 @@ class Agent:
             trace_id = events[0].trace_id if events else uuid7()
             state = AgentState(session_id=session_id, trace_id=trace_id)
         agent.state = await cls.replay_state(state, events)
+        # Unclosed context-prepare transactions do not survive a restart; their
+        # terminals (if any) were already reduced from the WAL.
+        agent.state.pending_compaction = None
+        agent.state.pending_reduction = None
         await agent._close_half_round(pending_approvals=pending_approvals)
         agent.subscribe()
         return agent
@@ -1471,6 +2166,14 @@ class Agent:
         elif etype == "context.compaction.applied":
             self._flush_inbox()
             await self.on_compaction_applied(ev)
+        elif etype == "context.reduction.requested":
+            # Reconstruct the live lock so applied/failed are validated with
+            # exactly the same values as in the live reducer (K10).
+            self._replay_reduction_lock(ev)
+        elif etype == "context.reduction.applied":
+            await self.on_reduction_applied(ev)
+        elif etype == "context.reduction.failed":
+            await self.on_reduction_failed(ev)
         elif etype == "agent.completed":
             self._flush_inbox()
             self.state.observe(ev)
@@ -1495,9 +2198,10 @@ class Agent:
                 int((ev.payload or {}).get("round") or self.state.round),
             )
         elif etype == "llm.request":
-            # Live flushes immediately before this publish; replay must land the
-            # buffered inputs before the request is observed (§7.6).
-            self._flush_inbox()
+            # Recovery requests publish without flushing (§7.6); the payload
+            # records which rule the live reducer used.
+            if ev.payload.get("inbox_flushed", True):
+                self._flush_inbox()
             self.state.observe(ev)
             self.state.inflight_request_id = ev.id
             self.state.last_context_digest = ev.payload.get("context_digest", "")
@@ -1569,6 +2273,7 @@ class Agent:
             self.state.pending_background &= approvals
             self.state.promote_pending.clear()
             self.state.pending_compaction = None
+            self.state.pending_reduction = None
             self.state.interrupt_pending = False
             self._tick()
             return  # keep the approval round open for a post-restart decision
@@ -1588,6 +2293,7 @@ class Agent:
         self.state.pending_background.clear()
         self.state.promote_pending.clear()
         self.state.pending_compaction = None
+        self.state.pending_reduction = None
         self.state.interrupt_pending = False
         if phases.can_transition(self.state.phase, phases.IDLE):
             self.state.set_phase(phases.IDLE)
