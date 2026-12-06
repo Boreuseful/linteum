@@ -111,6 +111,7 @@ KNOWN_TYPES: frozenset = frozenset(
         "context.assembled",
         "context.compaction.requested",
         "context.compaction.applied",
+        "context.compaction.failed",
         # Deterministic, persistent tool-output reduction (compaction design §3.2)
         "context.reduction.requested",
         "context.reduction.applied",

@@ -84,9 +84,25 @@ def content_hash(value) -> str:
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def digest_messages(messages: Sequence[dict]) -> str:
+    """Canonical hash of one message range (spec §6.5).
+
+    The snapshot and the future commit check must both call this function on
+    ``normalise_message`` output; hashing the raw state would give a different
+    value whenever an internal-only field is present.
+    """
+    blob = canonical_json({"messages": list(messages)})
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
 # ── checkpoint frames (spec §6.4) ──────────────────────────────────────────
 CHECKPOINT_VERSION = "compaction.checkpoint.v1"
 LEGACY_CHECKPOINT_VERSION = "legacy.v1"
+
+#: Version of the summariser instruction selected by a compaction snapshot
+#: (spec §9.1).  The instruction text itself lives with the compactor; the
+#: snapshot only records which template produced the checkpoint.
+PROMPT_VERSION = "compaction.summary.v1"
 
 CHECKPOINT_FRAMES = {
     CHECKPOINT_VERSION: (
@@ -362,17 +378,6 @@ def decide(
     )
 
 
-@dataclass(frozen=True, slots=True)
-class CompactionRange:
-    """Inclusive-exclusive slice of ``state.messages`` to replace by a summary."""
-
-    from_index: int
-    to_index: int
-
-    def __bool__(self) -> bool:
-        return self.to_index > self.from_index
-
-
 @dataclass(frozen=True)
 class ContextPlan:
     """A provider-ready message sequence plus its replay digest."""
@@ -617,8 +622,95 @@ def select_range(
     )
 
 
+def build_compaction_snapshot(
+    state,
+    plan: ContextPlan,
+    selection: SelectionResult,
+    decision: CompactionDecision,
+    policy: ContextPolicy,
+    *,
+    tools: Sequence[dict],
+    builder,
+) -> dict:
+    """Freeze one selected range into the ``context.compaction.requested`` body.
+
+    The snapshot is pure JSON and self-contained: the summariser needs only
+    these groups, never ``AgentState`` (spec §9.1 / T6).  ``messages`` keeps the
+    **original** content (S15); ``range_digest`` and every price use the reduced
+    view, mirroring the two later commit checks.
+    """
+    from_index = int(selection.from_index)
+    to_index = int(selection.to_index)
+    if not 0 <= from_index < to_index <= len(state.messages):
+        raise ValueError("compaction range is invalid")
+    messages = [
+        normalise_message(message)
+        for message in state.messages[from_index:to_index]
+    ]
+    reductions = _reduction_index(state)
+    reduction_ids = [
+        {"request_id": record.get("request_id", ""), "message_index": index}
+        for index, record in sorted(reductions.items())
+        # ``[from, n)`` is exactly the live view: earlier records are hidden by
+        # a checkpoint and later indices cannot exist.
+        if from_index <= index < len(state.messages)
+    ]
+    system_prompt = getattr(builder, "system_prompt", None)
+    system_blocks = getattr(builder, "system_blocks", ())
+    return {
+        # -- transaction and audit --
+        "from_index": from_index,
+        "to_index": to_index,
+        "source_digest": plan.digest,
+        "range_digest": digest_messages(messages),
+        "reason": decision.reason,
+        "stability": "range" if decision.reason == "manual" else "view",
+        "target_tokens": policy.max_summary_tokens,
+        "range_tokens": selection.range_tokens,
+        "tail_tokens": selection.tail_tokens,
+        "checkpoint_estimate": checkpoint_estimate(
+            policy.max_summary_tokens, CHECKPOINT_VERSION, from_index, to_index,
+        ),
+        "estimated_after": selection.estimated_after,
+        "boundary_kind": selection.boundary_kind,
+        "reduction_ids": reduction_ids,
+        "estimated_tokens": decision.estimated_tokens,
+        "trigger_tokens": decision.trigger_tokens,
+        "hard_limit_tokens": decision.hard_limit_tokens,
+        "window_tokens": decision.window_tokens,
+        "prompt_version": PROMPT_VERSION,
+        "checkpoint_version": CHECKPOINT_VERSION,
+        # -- immutable summary input --
+        "system": render_system_messages(system_prompt, system_blocks),
+        "prefix": builder.render_prefix(state, from_index),
+        "messages": messages,
+        "tools": [dict(tool) for tool in tools],
+    }
+
+
 class ContextBuilder(Protocol):
     async def build(self, state, *, ev=None, tools: Sequence = ()) -> ContextPlan: ...
+
+
+def render_system_messages(
+    system_prompt: Optional[str],
+    system_blocks: Sequence[str] = (),
+) -> list[dict]:
+    """Render the fixed host-owned system header in provider order.
+
+    Both the builder and the phase-3 compaction snapshot use this function so
+    the snapshot's ``system`` group is byte-for-byte the header the live plan
+    used (spec §9.1).
+    """
+    messages: list = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.extend(
+        {"role": "system", "content": block}
+        for block in system_blocks
+        if block
+    )
+    return messages
 
 
 class PassthroughContextBuilder:
@@ -644,13 +736,8 @@ class PassthroughContextBuilder:
         )
 
     async def build(self, state, *, ev=None, tools: Sequence = ()) -> ContextPlan:
-        messages: list = []
-        if self.system_prompt:
-            messages.append({"role": "system", "content": self.system_prompt})
-        messages.extend(
-            {"role": "system", "content": block}
-            for block in self.system_blocks
-            if block
+        messages: list = render_system_messages(
+            self.system_prompt, self.system_blocks,
         )
         messages.extend(self._normalise(m) for m in state.messages)
         tools_tuple = tuple(tools)
@@ -669,34 +756,18 @@ class PassthroughContextBuilder:
 
 
 class CompactingContextBuilder(PassthroughContextBuilder):
-    """Pass-through builder that replaces compacted message ranges by summaries.
+    """Derive the provider view from messages, checkpoints and reductions.
 
     Compaction records are stored on the state (full source messages remain in
     the append-only history); this builder only decides what the *provider* sees.
-    ``next_compaction`` picks a whole-turn prefix deterministically, so the agent
-    can request a summary without any I/O or provider access in the reducer.
+    Rendering precedence is **compaction range > reduction record > original**
+    (spec §12.1); every checkpoint is a ``user`` message so a summary never
+    gains system authority.
     """
 
-    def __init__(
-        self,
-        *,
-        system_prompt: Optional[str] = None,
-        system_blocks: Sequence[str] = (),
-    ) -> None:
-        self.system_prompt = system_prompt
-        self.system_blocks = (
-            (system_blocks,) if isinstance(system_blocks, str)
-            else tuple(system_blocks)
-        )
-
     async def build(self, state, *, ev=None, tools: Sequence = ()) -> ContextPlan:
-        messages: list = []
-        if self.system_prompt:
-            messages.append({"role": "system", "content": self.system_prompt})
-        messages.extend(
-            {"role": "system", "content": block}
-            for block in self.system_blocks
-            if block
+        messages: list = render_system_messages(
+            self.system_prompt, self.system_blocks,
         )
         messages.extend(self.render_prefix(state, len(state.messages)))
         tools_tuple = tuple(tools)
@@ -716,11 +787,15 @@ class CompactingContextBuilder(PassthroughContextBuilder):
         is normalised.  ``upto`` is typically the last compaction boundary, so
         the result is all checkpoints.
         """
-        records = {
-            int(record["from_index"]): record
-            for record in state.compactions
-            if "from_index" in record and "to_index" in record
-        }
+        records: dict = {}
+        for record in state.compactions:
+            if not isinstance(record, dict):
+                continue
+            try:
+                start = int(record["from_index"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            records[start] = record
         limit = max(0, min(int(upto), len(state.messages)))
         reductions = _reduction_index(state)
         messages: list = []
@@ -728,74 +803,40 @@ class CompactingContextBuilder(PassthroughContextBuilder):
         while index < limit:
             record = records.get(index)
             if record is not None:
-                end = int(record["to_index"])
+                try:
+                    end = int(record["to_index"])
+                except (KeyError, TypeError, ValueError):
+                    end = index
                 if end > index:
-                    messages.append(self._summary_message(record))
+                    messages.append(self._checkpoint_message(record))
                     index = end
                     continue
             messages.append(_view_message(state, index, reductions))
             index += 1
         return messages
 
-    def next_compaction(
-        self, state, plan: ContextPlan, policy: ContextPolicy
-    ) -> Optional[CompactionRange]:
-        """Return the next whole-turn prefix to compact, or ``None``."""
-        current = plan.estimated_tokens()
-        if not policy.enabled or current <= policy.max_tokens:
-            return None
-        messages = state.messages
-        last_to = max(
-            (int(record["to_index"]) for record in state.compactions), default=0
-        )
-        if last_to >= len(messages):
-            return None
-        keep = max(1, policy.keep_last_messages)
-        max_end = min(len(messages) - keep, self._last_user_index(messages))
-        if max_end <= last_to:
-            return None
-        boundaries = [
-            index
-            for index in range(last_to + 1, max_end + 1)
-            if messages[index].get("role") == "user"
-            # Background notifications are user-role *facts*, not a human turn
-            # boundary; cutting there could split a tool call from its result
-            # (§10.4).
-            and not messages[index].get("background_notification")
-        ]
-        if not boundaries:
-            return None
-        target = policy.effective_compact_to_tokens
-        summary_tokens = max(1, policy.max_summary_tokens)
-        chosen = None
-        for end in boundaries:
-            compacted = estimate_messages_tokens(messages[last_to:end])
-            if compacted <= summary_tokens:
-                continue
-            chosen = end
-            if current - compacted + summary_tokens <= target:
-                break
-        if chosen is None:
-            return None
-        return CompactionRange(last_to, chosen)
-
     @staticmethod
-    def _last_user_index(messages: Sequence[dict]) -> int:
-        for index in range(len(messages) - 1, -1, -1):
-            if (
-                messages[index].get("role") == "user"
-                and not messages[index].get("background_notification")
-            ):
-                return index
-        return len(messages)
+    def _checkpoint_message(record: dict) -> dict:
+        """Render one compaction record as a ``user`` checkpoint (spec §12.1).
 
-    @staticmethod
-    def _summary_message(record: dict) -> dict:
-        # The frame must be exactly the one checkpoint_token checks price
-        # (spec §6.4), otherwise `checkpoint_tokens` cannot describe the view.
-        version = record.get("checkpoint_version") or LEGACY_CHECKPOINT_VERSION
+        The frame must be exactly the one ``checkpoint_estimate`` prices; the
+        builder never reads the artifact store, so a legacy record that only
+        carries ``summary_ref`` renders the old frame around an empty body.
+        """
+        version = record.get("checkpoint_version")
+        if not version:
+            legacy = False
+            try:
+                legacy = int(record.get("schema", 0) or 0) == 1
+            except (TypeError, ValueError):
+                legacy = True
+            if not record.get("summary") and record.get("summary_ref"):
+                legacy = True  # old oversized summary: no artifact I/O
+            version = (
+                LEGACY_CHECKPOINT_VERSION if legacy else CHECKPOINT_VERSION
+            )
         return {
-            "role": "system",
+            "role": "user",
             "content": checkpoint_text(
                 version,
                 int(record.get("from_index", 0)),
@@ -803,3 +844,272 @@ class CompactingContextBuilder(PassthroughContextBuilder):
                 record.get("summary") or "",
             ),
         }
+
+
+# ── commit validation (spec §6.5 / §11.1) ──────────────────────────────────
+@dataclass(frozen=True, slots=True)
+class CommitCheck:
+    """The pure live/replay result of validating one ``applied`` candidate."""
+
+    ok: bool
+    code: str = ""
+    message: str = ""
+    duplicate: bool = False
+
+
+def validate_compaction_commit(
+    state,
+    payload: dict,
+    *,
+    builder,
+    tools: Sequence[dict],
+    pending: Optional[dict],
+    checkpoint_version: str,
+) -> CommitCheck:
+    """Validate an ``applied`` candidate without touching state or the WAL.
+
+    Live and replay call this same function: ``pending`` supplies the frozen
+    lock values live, while replay passes ``None`` and uses the payload's own
+    digests.  The builder is only used synchronously (``render_prefix`` /
+    ``digest``), so the validator remains pure and replay-safe.
+    """
+    try:
+        return _validate_compaction_commit(
+            state, payload, builder=builder, tools=tools,
+            pending=pending, checkpoint_version=checkpoint_version,
+        )
+    except Exception as exc:  # noqa: BLE001 - malformed candidates are data
+        return CommitCheck(
+            False,
+            "E_CONTEXT_COMPACTION_INVALID",
+            f"commit check failed: {exc}",
+        )
+
+
+def _validate_compaction_commit(
+    state,
+    payload: dict,
+    *,
+    builder,
+    tools: Sequence[dict],
+    pending: Optional[dict],
+    checkpoint_version: str,
+) -> CommitCheck:
+    messages = state.messages
+    try:
+        start = int(payload.get("from_index", -1))
+        end = int(payload.get("to_index", -1))
+    except (TypeError, ValueError):
+        return CommitCheck(False, "E_CONTEXT_COMPACTION_INVALID", "range is not numeric")
+    if not 0 <= start < end <= len(messages):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            f"range [{start},{end}) is invalid",
+        )
+    request_id = payload.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID", "request_id is required",
+        )
+
+    # Idempotency: the same transaction or the same range is already recorded.
+    for record in state.compactions:
+        if not isinstance(record, dict):
+            continue
+        if record.get("request_id") == request_id:
+            return CommitCheck(True, duplicate=True)
+        try:
+            if int(record.get("from_index", -1)) == start \
+                    and int(record.get("to_index", -1)) == end:
+                return CommitCheck(True, duplicate=True)
+        except (TypeError, ValueError):
+            continue
+
+    last_to = 0
+    for record in state.compactions:
+        if not isinstance(record, dict):
+            continue
+        try:
+            last_to = int(record.get("to_index", last_to))
+        except (TypeError, ValueError):
+            continue
+    if start != last_to:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            f"range starts at {start}, expected {last_to}",
+        )
+
+    if pending is not None:
+        if request_id != pending.get("request_id"):
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID",
+                "terminal belongs to another transaction",
+            )
+        if (
+            start != pending.get("from_index")
+            or end != pending.get("to_index")
+            or payload.get("source_digest") != pending.get("source_digest")
+            or payload.get("range_digest") != pending.get("range_digest")
+            or payload.get("reason") != pending.get("reason")
+            or payload.get("stability") != pending.get("stability")
+        ):
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID",
+                "terminal does not match the frozen lock",
+            )
+
+    pairs = pair_table(messages)
+    if pairs is None:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "tool-call pairing is malformed",
+        )
+    if not range_balanced(messages, start, end, pairs):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "range splits a tool call pair",
+        )
+    if tail_starts_with_tool(messages, end):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "range tail starts with a tool result",
+        )
+    if any(
+        isinstance(message, dict) and message.get("role") == "system"
+        for message in messages[start:end]
+    ):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "range crosses a system message",
+        )
+
+    stability = payload.get("stability")
+    if stability not in ("view", "range"):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "stability must be 'view' or 'range'",
+        )
+    source_digest = payload.get("source_digest")
+    if not isinstance(source_digest, str) or not source_digest:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID", "source_digest is invalid",
+        )
+    if stability == "view":
+        system = render_system_messages(
+            getattr(builder, "system_prompt", None),
+            getattr(builder, "system_blocks", ()),
+        )
+        view = list(system) + list(
+            builder.render_prefix(state, len(messages))
+        )
+        current_digest = builder.digest(tuple(view), tuple(tools))
+        if current_digest != source_digest:
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_STALE",
+                "current view digest changed since the transaction started",
+            )
+    else:
+        range_digest = payload.get("range_digest")
+        if not isinstance(range_digest, str) or not range_digest:
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID",
+                "range_digest is invalid",
+            )
+        current_range_digest = digest_messages([
+            normalise_message(message) for message in messages[start:end]
+        ])
+        if current_range_digest != range_digest:
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_STALE",
+                "range digest changed since the transaction started",
+            )
+
+    summary = payload.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "summary must be non-empty text",
+        )
+    try:
+        tokens = int(payload.get("tokens", -1))
+        range_tokens = int(payload.get("range_tokens", -1))
+        checkpoint_tokens = int(payload.get("checkpoint_tokens", -1))
+        freed_tokens = int(payload.get("freed_tokens", -1))
+    except (TypeError, ValueError):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID", "token prices are invalid",
+        )
+    expected_tokens = estimate_tokens(summary)
+    if tokens != expected_tokens:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            f"summary tokens {tokens} != estimated {expected_tokens}",
+        )
+    version = checkpoint_version or CHECKPOINT_VERSION
+    expected_checkpoint = estimate_tokens(
+        checkpoint_text(version, start, end, summary)
+    )
+    if checkpoint_tokens != expected_checkpoint:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "checkpoint_tokens does not match the rendered checkpoint",
+        )
+    if stability == "range":
+        current_range_tokens = range_view_tokens(state, start, end)
+        if checkpoint_tokens >= current_range_tokens:
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_TOO_LARGE",
+                "checkpoint is not strictly smaller than the current range view",
+            )
+    if checkpoint_tokens >= range_tokens:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_TOO_LARGE",
+            "checkpoint is not strictly smaller than the frozen range view",
+        )
+    if freed_tokens != range_tokens - checkpoint_tokens:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "freed_tokens does not match range_tokens - checkpoint_tokens",
+        )
+    if freed_tokens <= 0:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_TOO_LARGE",
+            "compaction frees no tokens",
+        )
+
+    # Audit fields: the record contract (spec §6.7 / K12) must hold after the
+    # commit, so reject a candidate that cannot produce a valid v2 record.
+    if not isinstance(payload.get("summarizer"), str) \
+            or not payload.get("summarizer"):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID", "summarizer is required",
+        )
+    if not isinstance(payload.get("prompt_version"), str) \
+            or not payload.get("prompt_version"):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID", "prompt_version is required",
+        )
+    try:
+        chunks = int(payload.get("chunks", 0))
+    except (TypeError, ValueError):
+        chunks = 0
+    if chunks < 1:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID", "chunks must be >= 1",
+        )
+    usage = payload.get("usage", {})
+    if not isinstance(usage, dict) or any(
+        key not in ("input_tokens", "output_tokens", "cache_read_tokens")
+        or isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        for key, value in usage.items()
+    ):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "usage must be canonical numeric fields",
+        )
+    if "fallback" in payload and not isinstance(payload["fallback"], bool):
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID", "fallback must be a bool",
+        )
+    return CommitCheck(True)

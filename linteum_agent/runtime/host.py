@@ -93,6 +93,7 @@ from .modes.model import (
 from .modes.selection import resolve_mode
 from .modes.source import BuiltinModeSource, PluginModeSource
 from .observability.run_logger import RunLogger
+from .recovery import find_unclosed_compactions, find_unclosed_reductions
 from .reduction import ContextReducer
 from .plugins.errors import (
     PluginConfigError,
@@ -298,6 +299,9 @@ class AgentHost:
         sandbox: Optional[Sandbox] = None,
         context_compactor: Optional[ContextCompactor] = None,
         context_reducer: Optional[ContextReducer] = None,
+        summarizer=None,
+        fallback_summarizer=None,
+        summarizer_factory=None,
         interrupt_controller: Optional[InterruptController] = None,
         lease_manager: Optional[LeaseManager] = None,
         endpoint: Optional[str] = None,
@@ -311,6 +315,8 @@ class AgentHost:
         #: Optional ``(provider, model) -> window tokens`` capability hook; the
         #: config and the profile declaration always win (spec §5.2).
         self._window_resolver = window_resolver
+        self._summarizer = summarizer
+        self._summarizer_factory = summarizer_factory
         cfg = self._current_config()
 
         # -- storage --------------------------------------------------------
@@ -407,8 +413,18 @@ class AgentHost:
         )
         if cfg.agent.background.enabled or cfg.agent.subagents.force_background:
             self._ensure_background_manager(cfg)
+        context_cfg = cfg.agent.context
         self.compactor = context_compactor or ContextCompactor(
-            self.bus, artifacts=self.storage.artifacts
+            self.bus,
+            artifacts=self.storage.artifacts,
+            # v1 defaults to the deterministic summarizer; a host can inject an
+            # LLMSummarizer (summary_profile is interpreted by that host code).
+            summarizer=self._build_summarizer(cfg),
+            fallback_summarizer=fallback_summarizer,
+            summary_input_ratio=context_cfg.summary_input_ratio,
+            chunk_input_ratio=context_cfg.chunk_input_ratio,
+            max_summary_chunks=context_cfg.max_summary_chunks,
+            allow_fallback=context_cfg.allow_fallback,
         )
         self.reducer = context_reducer or ContextReducer(
             self.bus, artifacts=self.storage.artifacts
@@ -434,6 +450,16 @@ class AgentHost:
     def current_config(self) -> AppConfig:
         """The effective configuration as of this call (used by the gateway)."""
         return self._current_config()
+
+    def _build_summarizer(self, cfg: AppConfig):
+        """Resolve the primary summariser without importing provider code here.
+
+        ``summary_profile`` is deliberately interpreted by the injected factory
+        (spec §14.1): the runtime never guesses a provider-backed window.
+        """
+        if self._summarizer_factory is not None:
+            return self._summarizer_factory(cfg)
+        return self._summarizer
 
     def apply_live_config(self) -> bool:
         """Re-apply config keys that have a live consumer. Never raises.
@@ -1456,6 +1482,35 @@ class AgentHost:
         if emit is not None:
             emit(record)
 
+    def _warn_unclosed_context_transactions(
+        self, session_id: str, events: Sequence[Event],
+    ) -> None:
+        """Log WAL start facts that never received a terminal (spec §13.3).
+
+        This is recovery diagnostics, not a WAL fact: it never publishes, never
+        mutates state, and never blocks a new transaction.  ``detected_at`` is
+        host-owned because the reducer has no clock.
+        """
+        detected_at = time.time()
+        for item in find_unclosed_compactions(events):
+            self._log({
+                "kind": "context.compaction",
+                "level": "warning",
+                "msg": "unclosed context compaction; the view is unchanged",
+                "session_id": session_id,
+                **item,
+                "detected_at": detected_at,
+            })
+        for item in find_unclosed_reductions(events):
+            self._log({
+                "kind": "context.reduction",
+                "level": "warning",
+                "msg": "unclosed context reduction; the view is unchanged",
+                "session_id": session_id,
+                **item,
+                "detected_at": detected_at,
+            })
+
     # -- lifecycle ----------------------------------------------------------
     async def start(self) -> "AgentHost":
         """Start the bus dispatch loop, plugins and the lease heartbeat (idempotent)."""
@@ -2204,6 +2259,10 @@ class AgentHost:
                 agent.state.config_digest = digest
                 agent.subscribe()
 
+            # Recovery never re-runs a transaction; an orphaned start fact is
+            # visible as a divergence warning instead (spec §13.3).
+            self._warn_unclosed_context_transactions(info.session_id, events)
+
             mode_summary = self._mode_summary(
                 resolution, default=(resolution.name == cfg.agent.modes.default),
             )
@@ -2283,6 +2342,34 @@ class AgentHost:
 
     def agents(self) -> dict:
         return {session_id: handle.agent for session_id, handle in self._handles.items()}
+
+    async def compact_session(
+        self, session_id: str, *, reason: str = "manual",
+    ) -> dict:
+        """Start a manual compaction on an idle root session (spec §14.2).
+
+        The Agent owns the precondition checks and returns the structured
+        acceptance result; this layer only enforces root-session ownership (a
+        child's parent lease owns its lifecycle) and maps a missing live agent
+        to ``E_INTERNAL``.
+        """
+        handle = self._handles.get(session_id)
+        if handle is None:
+            raise SessionNotFound(session_id)
+        if handle.kind != "root":
+            raise ConfigError(
+                "context compaction is only available on root sessions",
+                key="session_id",
+                code="E_CONTEXT_COMPACTION_BUSY",
+            )
+        agent = getattr(handle, "agent", None)
+        if agent is None:
+            raise ConfigError(
+                "session has no live agent",
+                key="session_id",
+                code="E_INTERNAL",
+            )
+        return await agent.request_compaction(reason=reason or "manual")
 
     def close_session(self, session_id: str) -> None:
         """Detach a session's reducer; durable history stays in the WAL.

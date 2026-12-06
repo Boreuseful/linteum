@@ -553,7 +553,8 @@ class SessionGateway:
         """Route one validated command; returns the ``result`` payload."""
         if self.read_only and cmd.name in (
             "user.message", "user.interrupt", "agent.resume",
-            "session.mode.set", "session.profile.set", "session.task.stop",
+            "session.mode.set", "session.profile.set", "session.compact",
+            "session.task.stop",
         ):
             raise GatewayError(
                 E_SESSION_LOCKED,
@@ -616,6 +617,8 @@ class SessionGateway:
                 return await self._artifact(cmd, connection)
             if cmd.name == "session.context":
                 return await self._context(cmd)
+            if cmd.name == "session.compact":
+                return await self._compact(cmd)
             if cmd.name == "session.tasks":
                 return self._tasks_result()
             if cmd.name == "session.task.stop":
@@ -880,6 +883,49 @@ class SessionGateway:
             "model": model,
             "config_digest": handle.config_digest,
         }
+
+    async def _compact(self, cmd: Command) -> dict:
+        """Accept one manual compaction (spec §14.2).
+
+        The command acknowledges acceptance only; ``compaction.applied`` /
+        ``compaction.failed`` frames carry the eventual outcome.  Busy is
+        checked against the projected phase and this gateway's own input queue
+        so a command cannot slip in while a round is starting.
+        """
+        async with self._input_lock:
+            busy = (
+                self._state.phase != phases.IDLE
+                or bool(self._input_queue)
+                or self._published_input_pending
+            )
+        if busy:
+            raise GatewayError(
+                E_BUSY,
+                "session is busy",
+                retryable=True,
+                location=LOCATION_SESSION,
+                context={"phase": self._state.phase},
+            )
+        reason = cmd.args.get("reason", "manual")
+        try:
+            result = await self.host.compact_session(
+                self.session_id, reason=reason,
+            )
+        except LookupError as exc:
+            raise GatewayError(
+                E_SESSION_NOT_FOUND,
+                f"session not found: {self.session_id!r}",
+                location=LOCATION_SESSION,
+            ) from exc
+        except ConfigError as exc:
+            raise GatewayError(
+                exc.code,
+                str(exc),
+                location=LOCATION_SESSION,
+                retryable=exc.code == "E_CONTEXT_COMPACTION_BUSY",
+                context={"key": exc.key},
+            ) from exc
+        return {"session_id": self.session_id, **dict(result or {})}
 
     async def _approval_decide(self, cmd: Command, connection: "ClientConnection") -> dict:
         call_id = cmd.args["call_id"]

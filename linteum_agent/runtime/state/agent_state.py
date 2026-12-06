@@ -23,7 +23,13 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ...bus.event import INLINE_LIMIT, Event
-from ..context import content_hash, estimate_content_tokens
+from ..context import (
+    CHECKPOINT_VERSION,
+    checkpoint_estimate,
+    checkpoint_text,
+    content_hash,
+    estimate_content_tokens,
+)
 from . import phases
 
 #: Checkpoint schema version.  New snapshots carry it; older snapshots without
@@ -35,6 +41,11 @@ STATE_SCHEMA_VERSION = 2
 #: the process's current ``agent.background.max_terminal_tasks`` (§7.1 / R7).
 BACKGROUND_TERMINAL_RETAIN = 32
 
+#: Bounded projection of compaction transaction outcomes (spec §4.1).  It is
+#: not a view source; it only lets "failed before a late applied" win across a
+#: checkpoint boundary, where the earlier ``failed`` fact is no longer replayed.
+COMPACTION_TERMINAL_RETAIN = 64
+
 #: Task states the background manager may publish.  ``terminal`` is an internal
 #: manager state only; the reducer sees one of the concrete terminal statuses.
 BACKGROUND_STATUSES = frozenset({
@@ -43,6 +54,85 @@ BACKGROUND_STATUSES = frozenset({
 BACKGROUND_TERMINAL_STATUSES = frozenset({
     "completed", "failed", "stopped", "lost",
 })
+
+_COMPACTION_USAGE_KEYS = frozenset({
+    "input_tokens", "output_tokens", "cache_read_tokens",
+})
+
+
+def _compaction_v2_problems(
+    record: dict, index: int, start: int, end: int,
+) -> list:
+    """Validate the full v2 compaction record shape (spec §4.5 / §6.7)."""
+    problems: list = []
+    prefix = f"COMPACTION: record[{index}]"
+    request_id = record.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        problems.append(f"{prefix} request_id is invalid")
+    summary = record.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        problems.append(f"{prefix} summary must be non-empty text")
+        summary = ""
+    version = record.get("checkpoint_version")
+    if not isinstance(version, str) or not version:
+        problems.append(f"{prefix} checkpoint_version is invalid")
+        version = CHECKPOINT_VERSION
+    tokens = record.get("tokens")
+    expected_tokens = estimate_content_tokens(summary)
+    if not isinstance(tokens, int) or isinstance(tokens, bool) \
+            or tokens != expected_tokens:
+        problems.append(f"{prefix} tokens do not match the summary")
+    try:
+        range_tokens = int(record["range_tokens"])
+        checkpoint_tokens = int(record["checkpoint_tokens"])
+        freed_tokens = int(record["freed_tokens"])
+    except (KeyError, TypeError, ValueError):
+        problems.append(f"{prefix} token prices are invalid")
+    else:
+        expected_checkpoint = estimate_content_tokens(
+            checkpoint_text(version, start, end, summary)
+        )
+        if checkpoint_tokens != expected_checkpoint:
+            problems.append(
+                f"{prefix} checkpoint_tokens do not match the checkpoint"
+            )
+        if checkpoint_tokens >= range_tokens:
+            problems.append(f"{prefix} checkpoint is not smaller than the range")
+        if freed_tokens != range_tokens - checkpoint_tokens:
+            problems.append(f"{prefix} freed_tokens is inconsistent")
+        if freed_tokens <= 0:
+            problems.append(f"{prefix} frees no tokens")
+    for name in ("source_digest", "range_digest"):
+        if not isinstance(record.get(name), str) or not record.get(name):
+            problems.append(f"{prefix} {name} is invalid")
+    if record.get("reason") not in (
+        "pressure", "overflow", "manual", "model_switch",
+    ):
+        problems.append(f"{prefix} reason is invalid")
+    if record.get("stability") not in ("view", "range"):
+        problems.append(f"{prefix} stability is invalid")
+    if not isinstance(record.get("summarizer"), str) \
+            or not record.get("summarizer"):
+        problems.append(f"{prefix} summarizer is invalid")
+    if not isinstance(record.get("fallback"), bool):
+        problems.append(f"{prefix} fallback must be a bool")
+    chunks = record.get("chunks")
+    if not isinstance(chunks, int) or isinstance(chunks, bool) or chunks < 1:
+        problems.append(f"{prefix} chunks must be >= 1")
+    usage = record.get("usage")
+    if not isinstance(usage, dict) or any(
+        key not in _COMPACTION_USAGE_KEYS
+        or isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        for key, value in usage.items()
+    ):
+        problems.append(f"{prefix} usage must be canonical numeric fields")
+    if not isinstance(record.get("prompt_version"), str) \
+            or not record.get("prompt_version"):
+        problems.append(f"{prefix} prompt_version is invalid")
+    if "summary_ref" in record:
+        problems.append(f"{prefix} v2 records must not carry summary_ref")
+    return problems
 
 
 @dataclass
@@ -157,6 +247,8 @@ class AgentState:
     # ── derived-context compaction records (full text stays in WAL/artifacts) ──
     compactions: list = field(default_factory=list)
     pending_compaction: Optional[dict] = None
+    #: ``request_id -> "applied" | "failed"`` terminal projection (spec §4.1).
+    compaction_terminals: dict = field(default_factory=dict)
     #: Persistent tool-output reductions (compaction design §3.2).  Each record
     #: replaces one ``tool`` message's content in every later derived view; the
     #: original stays in ``messages`` / the WAL for audit.
@@ -169,6 +261,12 @@ class AgentState:
         """Move to ``new``, enforcing the static transition table (§17)."""
         phases.assert_transition(self.phase, new)
         self.phase = new
+
+    def note_compaction_terminal(self, request_id: str, status: str) -> None:
+        """Project one compaction outcome into the bounded terminal map."""
+        self.compaction_terminals[str(request_id)] = status
+        while len(self.compaction_terminals) > COMPACTION_TERMINAL_RETAIN:
+            self.compaction_terminals.pop(next(iter(self.compaction_terminals)))
 
     # -- invariant checks ---------------------------------------------------
     def invariant_violations(self) -> list:
@@ -254,7 +352,11 @@ class AgentState:
                     f"I15: step_inbox[{index}] is {size}B > {INLINE_LIMIT}B"
                 )
         last_to = 0
+        compaction_requests: set = set()
         for index, record in enumerate(self.compactions):
+            if not isinstance(record, dict):
+                problems.append(f"COMPACTION: record[{index}] is malformed")
+                continue
             try:
                 start = int(record["from_index"])
                 end = int(record["to_index"])
@@ -270,9 +372,103 @@ class AgentState:
                     f"COMPACTION: record[{index}] range [{start},{end}) is invalid"
                 )
             last_to = end
-        if self.pending_compaction is not None and self.phase != phases.THINKING:
+            try:
+                schema = int(record.get("schema", 1) or 1)
+            except (TypeError, ValueError):
+                schema = 1
+            if schema >= 2:
+                problems.extend(
+                    _compaction_v2_problems(record, index, start, end)
+                )
+                request_id = record.get("request_id")
+                if isinstance(request_id, str) and request_id:
+                    if request_id in compaction_requests:
+                        problems.append(
+                            f"COMPACTION: duplicate request_id {request_id!r}"
+                        )
+                    compaction_requests.add(request_id)
+        if self.pending_compaction is not None:
+            if self.phase != phases.THINKING:
+                problems.append(
+                    f"COMPACTION: pending compaction while phase={self.phase!r}"
+                )
+            pending = self.pending_compaction
+            if not isinstance(pending, dict):
+                problems.append("COMPACTION: pending_compaction is not a mapping")
+            else:
+                required = (
+                    "request_id", "from_index", "to_index", "source_digest",
+                    "range_digest", "reason", "stability", "target_tokens",
+                    "range_tokens",
+                )
+                missing = [key for key in required if key not in pending]
+                if missing:
+                    problems.append(
+                        "COMPACTION: pending_compaction missing "
+                        + ", ".join(missing)
+                    )
+                if not isinstance(pending.get("request_id"), str) \
+                        or not pending.get("request_id"):
+                    problems.append(
+                        "COMPACTION: pending_compaction request_id is invalid"
+                    )
+                for name in ("source_digest", "range_digest"):
+                    if not isinstance(pending.get(name), str) \
+                            or not pending.get(name):
+                        problems.append(
+                            f"COMPACTION: pending_compaction {name} is invalid"
+                        )
+                if pending.get("reason") not in (
+                    "pressure", "overflow", "manual", "model_switch",
+                ):
+                    problems.append(
+                        "COMPACTION: pending_compaction reason is invalid"
+                    )
+                if pending.get("stability") not in ("view", "range"):
+                    problems.append(
+                        "COMPACTION: pending_compaction stability is invalid"
+                    )
+                try:
+                    start = int(pending.get("from_index"))
+                    end = int(pending.get("to_index"))
+                    target = int(pending.get("target_tokens"))
+                    range_tokens = int(pending.get("range_tokens"))
+                except (TypeError, ValueError):
+                    problems.append(
+                        "COMPACTION: pending_compaction range/prices are invalid"
+                    )
+                else:
+                    if not 0 <= start < end <= len(self.messages):
+                        problems.append(
+                            "COMPACTION: pending_compaction range "
+                            f"[{start},{end}) is invalid"
+                        )
+                    if target < 1 or range_tokens < 0:
+                        problems.append(
+                            "COMPACTION: pending_compaction prices are invalid"
+                        )
+                    elif 0 <= start < end <= len(self.messages):
+                        if range_tokens <= checkpoint_estimate(
+                            target, CHECKPOINT_VERSION, start, end,
+                        ):
+                            problems.append(
+                                "COMPACTION: pending_compaction range is not "
+                                "strictly larger than the checkpoint estimate"
+                            )
+        for request_id, status in self.compaction_terminals.items():
+            if not isinstance(request_id, str) or not request_id:
+                problems.append(
+                    "COMPACTION: compaction_terminals has an invalid request_id"
+                )
+            if status not in ("applied", "failed"):
+                problems.append(
+                    f"COMPACTION: compaction_terminals[{request_id!r}] has "
+                    f"status {status!r}"
+                )
+        if len(self.compaction_terminals) > COMPACTION_TERMINAL_RETAIN:
             problems.append(
-                f"COMPACTION: pending compaction while phase={self.phase!r}"
+                "COMPACTION: compaction_terminals exceeds "
+                f"{COMPACTION_TERMINAL_RETAIN} entries"
             )
         reduction_indices: set = set()
         for index, record in enumerate(self.reductions):
@@ -468,6 +664,7 @@ class AgentState:
             "compactions": [dict(record) for record in self.compactions],
             "pending_compaction": dict(self.pending_compaction)
             if self.pending_compaction is not None else None,
+            "compaction_terminals": dict(self.compaction_terminals),
             "reductions": [dict(record) for record in self.reductions],
             "pending_reduction": dict(self.pending_reduction)
             if self.pending_reduction is not None else None,
@@ -483,6 +680,9 @@ class AgentState:
             item = dict(record)
             item.setdefault("schema", 1)
             compactions.append(item)
+        terminals = data.get("compaction_terminals")
+        if not isinstance(terminals, dict):
+            terminals = {}
         return cls(
             session_id=data["session_id"],
             trace_id=data["trace_id"],
@@ -519,6 +719,10 @@ class AgentState:
             compactions=compactions,
             pending_compaction=dict(data["pending_compaction"])
             if data.get("pending_compaction") is not None else None,
+            compaction_terminals={
+                str(request_id): str(status)
+                for request_id, status in terminals.items()
+            },
             reductions=[dict(record) for record in data.get("reductions", [])],
             pending_reduction=dict(data["pending_reduction"])
             if data.get("pending_reduction") is not None else None,

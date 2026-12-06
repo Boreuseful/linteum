@@ -9,6 +9,7 @@ Layers, bottom-up:
 * :mod:`linteum_agent.runtime.context` — :class:`ContextPlan` + deterministic digest.
 * :mod:`linteum_agent.runtime.compaction` — deterministic summary effect for context compaction.
 * :mod:`linteum_agent.runtime.reduction` — deterministic, persistent tool-output reduction.
+* :mod:`linteum_agent.runtime.recovery` — WAL-only unclosed-transaction diagnostics.
 * :mod:`linteum_agent.runtime.agent` — the pure, event-driven :class:`Agent` reducer.
 * :mod:`linteum_agent.runtime.background` — :class:`BackgroundTaskManager`:
   ``start``/``stop``/``list_tasks`` lifecycle, async ReAct notifications.
@@ -40,6 +41,7 @@ __all__ = [
     "context",
     "compaction",
     "reduction",
+    "recovery",
     "interrupt",
     "modes",
     "plugins",

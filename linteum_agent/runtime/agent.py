@@ -25,13 +25,21 @@ from ..bus.artifact import NullArtifactStore, hydrate_events
 from ..bus.errors import BusError, ErrorCode
 from ..bus.event import INLINE_LIMIT, Event, uuid7
 from .context import (
+    CHECKPOINT_VERSION,
+    LEGACY_CHECKPOINT_VERSION,
+    CommitCheck,
     ContextBuilder,
     ContextPolicy,
     PassthroughContextBuilder,
+    build_compaction_snapshot,
     content_hash,
     decide,
     estimate_content_tokens,
+    pair_table,
+    range_balanced,
     select_range,
+    tail_starts_with_tool,
+    validate_compaction_commit,
 )
 from .errors import ErrorSource, error_info
 from .reduction import has_reducible_text
@@ -182,6 +190,7 @@ class Agent:
             ("approval.granted", self.on_approval),
             ("agent.resumed", self.on_resumed),
             ("context.compaction.applied", self.on_compaction_applied),
+            ("context.compaction.failed", self.on_compaction_failed),
             # Persistent tool-output reductions (spec §8.3).
             ("context.reduction.applied", self.on_reduction_applied),
             ("context.reduction.failed", self.on_reduction_failed),
@@ -294,6 +303,164 @@ class Agent:
                 # The model alias is host-owned; switching it here keeps the
                 # swap under the same reducer lock as the rest of the surface.
                 self.model = model
+
+    async def request_compaction(self, *, reason: str = "manual") -> dict:
+        """Start one manual compaction on an idle session (spec §7.7).
+
+        The command is accepted as soon as the transaction is frozen: summary
+        work continues in ``ContextCompactor`` and its outcome arrives as a
+        ``context.compaction.applied`` / ``failed`` fact.  The returned dict
+        therefore reports preconditions (``busy`` / ``disabled`` / ``replay``),
+        acceptance (``stage``), or a synchronous failure (no safe range /
+        publish failure), never the summary result.
+
+        The whole check-and-start sequence runs under the reducer lock so a
+        bus handler cannot interleave a ``user.message`` between the idle check
+        and the THINKING transition.
+        """
+        async with self._reducer_lock:
+            return await self._request_compaction(reason=reason or "manual")
+
+    def _manual_ready(self) -> bool:
+        """All preconditions for a manual transaction (spec §7.7)."""
+        return (
+            self.state.phase == phases.IDLE
+            and not self.state.pending
+            and not self.state.pending_subagents
+            and not self.state.pending_background
+            and not self.state.promote_pending
+            and self.state.pending_compaction is None
+            and self.state.pending_reduction is None
+            and not self.state.interrupt_pending
+            and not self.state.step_inbox
+        )
+
+    def _abort_manual_compaction(self) -> None:
+        """Clear this attempt's transient marks and return to IDLE.
+
+        Only used when the transaction never started (build/snapshot failure or
+        cancellation); an accepted transaction is closed by its terminal fact,
+        which owns the lock and the manual marks.
+        """
+        self._manual_cycle = False
+        self._manual_decision = None
+        self._reset_cycle_marks()
+        self.state.pending_compaction = None
+        self.state.pending_reduction = None
+        self._flush_inbox()
+        if phases.can_transition(self.state.phase, phases.IDLE):
+            self.state.set_phase(phases.IDLE)
+        self._tick()
+
+    async def _request_compaction(self, *, reason: str) -> dict:
+        policy = self.context_policy
+        if self._replaying:
+            return {"requested": False, "reason": "replay", "context_tokens": 0}
+        if policy is None or not policy.enabled:
+            return {"requested": False, "reason": "disabled", "context_tokens": 0}
+        if not self._manual_ready():
+            return {"requested": False, "reason": "busy", "context_tokens": 0}
+
+        # Manual compaction always records the "manual" decision reason: it
+        # selects the largest safe range and stability is checked on the raw
+        # range alone (design §2.2.4 / §3.4).  The caller's optional label is
+        # command-surface metadata and is not part of the event contract.
+        self.state.set_phase(phases.THINKING)
+        self._tick()
+        try:
+            plan = await self.ctx_builder.build(
+                self.state, ev=None, tools=self.tools_schema,
+            )
+            plan_tokens = plan.estimated_tokens()
+        except asyncio.CancelledError:
+            self._abort_manual_compaction()
+            raise
+        except Exception:  # noqa: BLE001 - an unpriceable state is data
+            decision = decide(0, policy, reason="manual", force=True)
+            self._abort_manual_compaction()
+            self._warn_context(
+                decision, 0, "E_CONTEXT_COMPACTION_INVALID",
+            )
+            return {
+                "requested": False,
+                "reason": "invalid_state",
+                "context_tokens": 0,
+            }
+
+        decision = decide(plan_tokens, policy, reason="manual", force=True)
+        self._manual_cycle = True
+        self._manual_decision = decision
+        self._reduction_attempted = False
+        self._compaction_failed_this_cycle = False
+        try:
+            # A. The manual path includes the reduction sub-step: try once,
+            # then select on the rebuilt view (spec §7.7 step 3).
+            if policy.tool_output_max_tokens > 0:
+                candidate = self._pick_reduction_candidate(plan)
+                if candidate is not None:
+                    self._reduction_attempted = True
+                    if await self._request_reduction(
+                        None, plan, candidate, "manual",
+                        inbox_flushed=False,
+                    ):
+                        return {
+                            "requested": True,
+                            "stage": "reduction",
+                            "context_tokens": plan_tokens,
+                        }
+
+            # B. Select immediately when there is no reduction to await.
+            try:
+                selection = select_range(
+                    self.state, plan_tokens, policy, decision,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - malformed state is data
+                self._abort_manual_compaction()
+                self._warn_context(
+                    decision, plan_tokens, "E_CONTEXT_COMPACTION_INVALID",
+                )
+                return {
+                    "requested": False,
+                    "reason": "invalid_state",
+                    "context_tokens": plan_tokens,
+                }
+            if selection is None:
+                # No start fact exists, so there is nothing to fail: report
+                # the structured result and leave the view unchanged.
+                await self._compaction_prepare_failed(
+                    None, plan, decision,
+                )
+                return {
+                    "requested": False,
+                    "reason": "nothing_to_compact",
+                    "context_tokens": plan_tokens,
+                }
+
+            started = await self._start_compaction(
+                None, plan, selection, decision, inbox_flushed=False,
+            )
+            if not started:
+                # ``_start_compaction`` already cleared the lock and restored
+                # IDLE; a publish failure is the only synchronous reason the
+                # spec asks the command result to distinguish.
+                return {
+                    "requested": False,
+                    "reason": "publish_failed",
+                    "context_tokens": plan_tokens,
+                }
+            return {
+                "requested": True,
+                "stage": "compaction",
+                "from_index": selection.from_index,
+                "to_index": selection.to_index,
+                "context_tokens": plan_tokens,
+            }
+        except asyncio.CancelledError:
+            if self._manual_cycle:
+                self._abort_manual_compaction()
+            raise
 
     def close(self) -> None:
         """Release the bus subscriptions (alias of :meth:`unsubscribe`)."""
@@ -783,7 +950,40 @@ class Agent:
 
         # An in-flight context-prepare transaction must leave a terminal fact,
         # otherwise a late reducer result would be live-ignored but replayed
-        # (spec §13.2 / T13).
+        # (spec §13.2 / T13).  The compaction terminal is published before the
+        # lock is cleared by ``_reset_turn_marks`` below.
+        pending_compaction = self.state.pending_compaction
+        if pending_compaction is not None:
+            request_id = pending_compaction.get("request_id", "")
+            info = error_info(
+                "E_CANCELLED",
+                source=ErrorSource.AGENT.value,
+                location="linteum_agent.runtime.agent.Agent.on_interrupt",
+                message="context compaction cancelled by user interrupt",
+                enters_history=False,
+            ).to_dict()
+            await self._publish(Event.create(
+                "context.compaction.failed",
+                {
+                    "request_id": request_id,
+                    "from_index": pending_compaction.get("from_index", -1),
+                    "to_index": pending_compaction.get("to_index", -1),
+                    "source_digest": pending_compaction.get("source_digest", ""),
+                    "range_digest": pending_compaction.get("range_digest", ""),
+                    "reason": pending_compaction.get("reason", ""),
+                    "stability": pending_compaction.get("stability", ""),
+                    "stage": "cancel",
+                    "code": "E_CANCELLED",
+                    "error_info": info,
+                    "retryable": False,
+                    "view_changed": False,
+                },
+                session_id=self.session_id,
+                trace_id=self.state.trace_id,
+                cause_id=request_id,
+            ))
+            self.state.note_compaction_terminal(request_id, "failed")
+
         if self.state.pending_reduction is not None:
             pending = self.state.pending_reduction
             info = error_info(
@@ -823,57 +1023,453 @@ class Agent:
         self._tick()
 
     async def on_compaction_applied(self, ev: Event) -> None:
-        """Apply a recorded summary and re-issue the request it was blocking."""
+        """Validate and commit one ``applied`` candidate (spec §6.5 / §11.2)."""
         if not self._mine(ev):
             return
-        payload = ev.payload
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        request_id = payload.get("request_id") or ev.cause_id or ev.id
+        if self._replaying:
+            self._replay_compaction_applied(ev, payload, request_id)
+            return
+
+        terminal = self.state.compaction_terminals.get(request_id)
+        if terminal == "applied":
+            self.state.observe(ev)  # idempotent duplicate
+            return
+        if terminal == "failed":
+            self._divergence(ev, "applied after a failed terminal")
+            self.state.observe(ev)
+            return
+
         pending = self.state.pending_compaction
-        start = int(payload.get("from_index", -1))
-        end = int(payload.get("to_index", -1))
-        valid_range = 0 <= start < end <= len(self.state.messages)
         if pending is None:
-            if self._replaying and valid_range and self._is_next_compaction(start):
-                self.state.observe(ev)
-                self.state.compactions.append(self._compaction_record(payload))
-            return  # stale / already superseded in the live loop
-        if (
-            payload.get("source_digest") != pending.get("source_digest")
-            or start != pending.get("from_index")
-            or end != pending.get("to_index")
-            or not valid_range
-        ):
+            return  # live late/superseded result: never mutates the view
+        if request_id != pending.get("request_id"):
+            self._divergence(ev, "terminal belongs to another transaction")
+            return
+
+        legacy = self._is_legacy_applied(payload)
+        check = self._commit_check(payload, pending, request_id, legacy=legacy)
+        if check.duplicate:
             self.state.pending_compaction = None
-            plan = await self.ctx_builder.build(
-                self.state, ev=ev, tools=self.tools_schema
-            )
-            await self._context_overflow(
-                ev, plan,
-                message="compaction result was stale or invalid",
+            self.state.note_compaction_terminal(request_id, "applied")
+            self._tick()
+            await self._after_compaction_success(ev, pending)
+            return
+        if not check.ok:
+            # The compactor's applied is only a candidate.  A rejected candidate
+            # becomes an Agent-authored visible failure terminal (spec §6.4).
+            self.state.pending_compaction = None
+            self.state.note_compaction_terminal(request_id, "failed")
+            self._tick()
+            info = error_info(
+                check.code,
+                source=ErrorSource.CONTEXT.value,
+                location=(
+                    "linteum_agent.runtime.agent.Agent.on_compaction_applied"
+                ),
+                message=check.message,
+                retryable=False,
+                enters_history=False,
+            ).to_dict()
+            try:
+                await self._publish_compaction_failed(
+                    pending, stage="validate", code=check.code, info=info,
+                )
+            except asyncio.CancelledError:
+                raise
+            except BusError:
+                pass  # the lock is already cleared; continue the turn
+            await self._after_compaction_failure(
+                ev, pending, code=check.code, message=check.message,
             )
             return
+
         self.state.observe(ev)
-        self.state.compactions.append(self._compaction_record(payload))
+        self.state.compactions.append(
+            self._compaction_record(payload, request_id=request_id, legacy=legacy)
+        )
+        self.state.pending_compaction = None
+        self.state.note_compaction_terminal(request_id, "applied")
+        self._tick()
+        await self._after_compaction_success(ev, pending)
+
+    def _replay_compaction_applied(
+        self, ev: Event, payload: dict, request_id: str,
+    ) -> None:
+        """Replay one ``applied`` with the same pure check as live (K10)."""
+        self.state.observe(ev)
+        pending = self.state.pending_compaction
+        if pending is not None and pending.get("request_id") == request_id:
+            self.state.pending_compaction = None
+        terminal = self.state.compaction_terminals.get(request_id)
+        if terminal == "applied":
+            return
+        if terminal == "failed":
+            self._divergence(ev, "applied after a failed terminal")
+            return
+        legacy = self._is_legacy_applied(payload)
+        check = self._commit_check(payload, None, request_id, legacy=legacy)
+        if check.duplicate:
+            self.state.note_compaction_terminal(request_id, "applied")
+            return
+        if not check.ok:
+            # Replay never publishes; the recovery scan reports the missing
+            # Agent-authored failed terminal later (spec §11.2).
+            self.state.note_compaction_terminal(request_id, "failed")
+            return
+        self.state.compactions.append(
+            self._compaction_record(payload, request_id=request_id, legacy=legacy)
+        )
+        self.state.note_compaction_terminal(request_id, "applied")
+        if str(payload.get("reason") or "") == "manual":
+            self._flush_inbox()
+            if self.state.phase != phases.IDLE and phases.can_transition(
+                self.state.phase, phases.IDLE
+            ):
+                self.state.set_phase(phases.IDLE)
+
+    async def on_compaction_failed(self, ev: Event) -> None:
+        """Reduce a failed terminal: clear the matching lock, then continue."""
+        if not self._mine(ev):
+            return
+        self.state.observe(ev)
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        request_id = payload.get("request_id") or ev.cause_id
+        terminal = (
+            self.state.compaction_terminals.get(request_id)
+            if request_id else None
+        )
+        if terminal == "applied":
+            self._divergence(ev, "failed after an accepted applied")
+            return
+        if terminal == "failed":
+            return  # idempotent duplicate / own validate terminal
+        pending = self.state.pending_compaction
+        if request_id:
+            self.state.note_compaction_terminal(request_id, "failed")
+        if pending is None or request_id != pending.get("request_id"):
+            if pending is not None:
+                self._divergence(ev, "failed terminal belongs to another transaction")
+            elif self._replaying:
+                self._replay_manual_terminal(payload, None)
+            return
         self.state.pending_compaction = None
         self._tick()
+        if self._replaying:
+            self._replay_manual_terminal(payload, pending)
+            return
+        await self._after_compaction_failure(
+            ev, pending,
+            code=str(payload.get("code") or ""),
+            message=str(payload.get("stage") or ""),
+        )
+
+    def _replay_manual_terminal(
+        self, payload: dict, pending: Optional[dict],
+    ) -> None:
+        """Mirror the live manual terminal's flush + IDLE on replay (§11.3)."""
+        reason = str(payload.get("reason") or (pending or {}).get("reason") or "")
+        if reason != "manual":
+            return
+        self._flush_inbox()
+        if self.state.phase != phases.IDLE and phases.can_transition(
+            self.state.phase, phases.IDLE
+        ):
+            self.state.set_phase(phases.IDLE)
+
+    async def _after_compaction_success(self, ev: Event, pending: dict) -> None:
+        """Reason-specific continuation after a committed checkpoint."""
+        reason = str(pending.get("reason") or "pressure")
+        if reason == "manual":
+            self._manual_cycle = False
+            self._manual_decision = None
+            self._reset_cycle_marks()
+            self._flush_inbox()
+            if phases.can_transition(self.state.phase, phases.IDLE):
+                self.state.set_phase(phases.IDLE)
+            self._tick()
+            return
+        if reason == "overflow":
+            await self._finish_overflow_success(ev)
+            return
         await self._intent("llm.request", ev)
 
-    def _is_next_compaction(self, start: int) -> bool:
-        last_to = max(
-            (int(record["to_index"]) for record in self.state.compactions), default=0
+    async def _finish_overflow_success(self, ev: Event) -> None:
+        """Retry once after an overflow compaction, or keep the original error."""
+        policy = self.context_policy
+        built = await self._build_plan(ev)
+        if built is None:
+            return
+        plan, plan_tokens = built
+        origin = self._overflow_origin or {}
+        origin_tokens = origin.get("estimated_tokens")
+        if (
+            policy is not None
+            and policy.enabled
+            and plan_tokens <= policy.hard_limit_tokens
+            and origin_tokens is not None
+            and plan_tokens < origin_tokens
+            and plan.digest != origin.get("context_digest")
+        ):
+            # Overflow recovery publishes without flushing inbox, matching the
+            # request that triggered it (spec §7.6 / §11.2).
+            await self._retry_after_overflow(ev, plan, inbox_flushed=False)
+            return
+        await self._finish_overflow_failure(ev)
+
+    async def _after_compaction_failure(
+        self, ev: Event, pending: dict, *, code: str = "", message: str = "",
+    ) -> None:
+        """Reason-specific continuation after a failed transaction (§11.3)."""
+        policy = self.context_policy
+        if policy is None or not policy.enabled:
+            await self._end_round_with_error(
+                ev,
+                code=code or "E_CONTEXT_COMPACTION_INVALID",
+                detail=None,
+            )
+            return
+        # The transaction is over, so buffered input may rejoin history now.
+        had_inbox = bool(self.state.step_inbox)
+        self._flush_inbox()
+        if had_inbox:
+            self._tick()
+        built = await self._build_plan(ev)
+        if built is None:
+            return
+        plan, plan_tokens = built
+        decision = decide(
+            plan_tokens, policy,
+            reason=str(pending.get("reason") or "pressure"), force=True,
         )
-        return start == last_to
+        self._compaction_failed_this_cycle = True
+        await self._compaction_prepare_failed(
+            ev, plan, decision,
+            code=code,
+            message=message,
+            inbox_flushed=True,
+        )
+
+    def _commit_check(
+        self, payload: dict, pending: Optional[dict], request_id: str, *,
+        legacy: bool,
+    ) -> CommitCheck:
+        if legacy:
+            return self._validate_legacy_commit(payload, pending, request_id)
+        try:
+            return validate_compaction_commit(
+                self.state, payload,
+                builder=self.ctx_builder,
+                tools=self.tools_schema,
+                pending=pending,
+                checkpoint_version=(
+                    payload.get("checkpoint_version") or CHECKPOINT_VERSION
+                ),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - malformed candidates are data
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID",
+                f"commit check failed: {exc}",
+            )
 
     @staticmethod
-    def _compaction_record(payload: dict) -> dict:
+    def _is_legacy_applied(payload: dict) -> bool:
+        """Old WAL applieds lack all three v2 anchors (spec §4.6)."""
+        return (
+            payload.get("request_id") is None
+            and payload.get("range_digest") is None
+            and payload.get("stability") is None
+        )
+
+    def _validate_legacy_commit(
+        self, payload: dict, pending: Optional[dict], request_id: str,
+    ) -> CommitCheck:
+        try:
+            start = int(payload.get("from_index", -1))
+            end = int(payload.get("to_index", -1))
+        except (TypeError, ValueError):
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID", "legacy range is invalid",
+            )
+        if not 0 <= start < end <= len(self.state.messages):
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID", "legacy range is invalid",
+            )
+        for record in self.state.compactions:
+            if not isinstance(record, dict):
+                continue
+            if request_id and record.get("request_id") == request_id:
+                return CommitCheck(True, duplicate=True)
+            try:
+                if int(record.get("from_index", -1)) == start \
+                        and int(record.get("to_index", -1)) == end:
+                    return CommitCheck(True, duplicate=True)
+            except (TypeError, ValueError):
+                continue
+        last_to = 0
+        for record in self.state.compactions:
+            if not isinstance(record, dict):
+                continue
+            try:
+                last_to = int(record.get("to_index", last_to))
+            except (TypeError, ValueError):
+                continue
+        if start != last_to:
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID",
+                f"legacy range starts at {start}, expected {last_to}",
+            )
+        if pending is not None:
+            if start != pending.get("from_index") or end != pending.get("to_index"):
+                return CommitCheck(
+                    False, "E_CONTEXT_COMPACTION_INVALID",
+                    "legacy terminal does not match the frozen range",
+                )
+            if payload.get("source_digest") != pending.get("source_digest"):
+                return CommitCheck(
+                    False, "E_CONTEXT_COMPACTION_INVALID",
+                    "legacy source_digest does not match the lock",
+                )
+        pairs = pair_table(self.state.messages)
+        if pairs is None or not range_balanced(
+            self.state.messages, start, end, pairs,
+        ):
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID",
+                "legacy range splits a tool call pair",
+            )
+        if tail_starts_with_tool(self.state.messages, end):
+            return CommitCheck(
+                False, "E_CONTEXT_COMPACTION_INVALID",
+                "legacy range tail starts with a tool result",
+            )
+        return CommitCheck(True)
+
+    @staticmethod
+    def _safe_int(value, default: int = 0) -> int:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    @classmethod
+    def _compaction_record(
+        cls, payload: dict, *, request_id: str, legacy: bool = False,
+    ) -> dict:
+        start = cls._safe_int(payload.get("from_index"), 0)
+        end = cls._safe_int(payload.get("to_index"), 0)
+        if legacy:
+            return {
+                "request_id": request_id,
+                "from_index": start,
+                "to_index": end,
+                "summary": payload.get("summary", ""),
+                "summary_ref": payload.get("summary_ref"),
+                "source_digest": payload.get("source_digest", ""),
+                "tokens": cls._safe_int(payload.get("tokens"), 0),
+                "freed_tokens": 0,
+                "fallback": bool(payload.get("fallback", False)),
+                "checkpoint_version": LEGACY_CHECKPOINT_VERSION,
+                "schema": 1,
+            }
+        usage = payload.get("usage")
+        canonical_usage = {}
+        if isinstance(usage, dict):
+            for key in ("input_tokens", "output_tokens", "cache_read_tokens"):
+                value = usage.get(key)
+                if isinstance(value, bool):
+                    continue
+                if isinstance(value, (int, float)):
+                    canonical_usage[key] = value
         return {
-            "from_index": int(payload.get("from_index", 0)),
-            "to_index": int(payload.get("to_index", 0)),
+            "request_id": request_id,
+            "from_index": start,
+            "to_index": end,
             "summary": payload.get("summary", ""),
-            "summary_ref": payload.get("summary_ref"),
+            "tokens": cls._safe_int(payload.get("tokens"), 0),
+            "range_tokens": cls._safe_int(payload.get("range_tokens"), 0),
+            "checkpoint_tokens": cls._safe_int(
+                payload.get("checkpoint_tokens"), 0,
+            ),
+            "freed_tokens": cls._safe_int(payload.get("freed_tokens"), 0),
             "source_digest": payload.get("source_digest", ""),
-            "tokens": int(payload.get("tokens", 0)),
+            "range_digest": payload.get("range_digest", ""),
+            "reason": payload.get("reason", ""),
+            "stability": payload.get("stability", ""),
+            "summarizer": payload.get("summarizer", ""),
             "fallback": bool(payload.get("fallback", False)),
+            "usage": canonical_usage,
+            "chunks": cls._safe_int(payload.get("chunks"), 1) or 1,
+            "prompt_version": payload.get("prompt_version", ""),
+            "checkpoint_version": (
+                payload.get("checkpoint_version") or CHECKPOINT_VERSION
+            ),
+            "schema": 2,
         }
+
+    async def _publish_compaction_failed(
+        self, pending: dict, *, stage: str, code: str, info: dict,
+    ) -> None:
+        request_id = pending.get("request_id", "")
+        emit = getattr(self.bus, "emit_log", None)
+        if emit is not None:
+            emit({
+                "kind": "context.compaction",
+                "level": "warning",
+                "msg": "context compaction rejected by the agent",
+                "session_id": self.session_id,
+                "request_id": request_id,
+                "from_index": pending.get("from_index", -1),
+                "to_index": pending.get("to_index", -1),
+                "reason": pending.get("reason", ""),
+                "stage": stage,
+                "code": code,
+            })
+        await self._publish(Event.create(
+            "context.compaction.failed",
+            {
+                "request_id": request_id,
+                "from_index": pending.get("from_index", -1),
+                "to_index": pending.get("to_index", -1),
+                "source_digest": pending.get("source_digest", ""),
+                "range_digest": pending.get("range_digest", ""),
+                "reason": pending.get("reason", ""),
+                "stability": pending.get("stability", ""),
+                "stage": stage,
+                "code": code,
+                "error_info": info,
+                "retryable": False,
+                "view_changed": False,
+            },
+            session_id=self.session_id,
+            trace_id=self.state.trace_id,
+            cause_id=request_id,
+        ))
+
+    def _divergence(self, ev: Event, detail: str) -> None:
+        """Report a live/replay terminal-order divergence without writing WAL."""
+        emit = getattr(self.bus, "emit_log", None)
+        if emit is None:
+            return
+        try:
+            emit({
+                "kind": "context.compaction",
+                "level": "warning",
+                "msg": "compaction divergence",
+                "session_id": self.session_id,
+                "detail": detail,
+                "event_id": getattr(ev, "id", ""),
+                "seq": getattr(ev, "seq", 0),
+                "request_id": (
+                    (ev.payload or {}).get("request_id")
+                    if isinstance(ev.payload, dict) else None
+                ),
+            })
+        except Exception:  # noqa: BLE001 - a log sink must never break the reducer
+            pass
 
     async def on_approval(self, ev: Event) -> None:
         if not self._mine(ev):
@@ -1338,6 +1934,13 @@ class Agent:
     async def _intent(self, etype: str, parent: Event) -> None:
         if self._replaying:
             return
+        if (
+            self.state.pending_compaction is not None
+            or self.state.pending_reduction is not None
+        ):
+            # Yield before flushing/building: a context-prepare transaction owns
+            # the view until its terminal fact arrives (T5 / T8).
+            return
         if (reason := self.state.budget.check(self.state)):
             if phases.can_transition(self.state.phase, phases.PAUSED):
                 self.state.set_phase(phases.PAUSED)
@@ -1433,6 +2036,8 @@ class Agent:
         ``inbox_flushed`` is carried through to every request this method
         publishes so replay can reproduce the live flush decision exactly.
         """
+        if self.state.pending_compaction is not None:
+            return  # one frozen transaction per session
         if self._compaction_failed_this_cycle:
             await self._skip_new_compaction(
                 parent, plan, decision, inbox_flushed=inbox_flushed,
@@ -1515,11 +2120,82 @@ class Agent:
 
     async def _start_compaction(
         self, parent, plan, selection, decision, *, inbox_flushed: bool,
-    ) -> None:
-        """Transaction start (M4).  This slice stops at a valid selection."""
-        await self._compaction_prepare_failed(
-            parent, plan, decision, inbox_flushed=inbox_flushed,
+    ) -> bool:
+        """Freeze the range, set the lock, then publish the start fact (spec §9.2).
+
+        Returns ``True`` only when the start fact was committed; every failure
+        path has already applied the trigger's failure semantics and cleared the
+        lock.  Other callers may ignore the result, while the manual entry point
+        uses it to distinguish "accepted" from "publish failed".
+
+        Snapshot, lock and publish happen in one reducer step.  The live
+        reducer deliberately does not flush ``step_inbox`` here: buffered input
+        stays out of ``messages`` until the terminal fact arrives, which is what
+        keeps a ``view``-stable transaction stable (T8).  ``inbox_flushed`` is
+        recorded only so replay can reproduce the flush the caller already did.
+        """
+        policy = self.context_policy
+        if policy is None:  # defensive: a selection implies an enabled policy
+            await self._compaction_prepare_failed(
+                parent, plan, decision, inbox_flushed=inbox_flushed,
+            )
+            return False
+        try:
+            snapshot = build_compaction_snapshot(
+                self.state, plan, selection, decision, policy,
+                tools=self.tools_schema, builder=self.ctx_builder,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - malformed state is data
+            if self._overflow_origin is not None:
+                await self._finish_overflow_failure(parent)
+            else:
+                await self._compaction_prepare_failed(
+                    parent, plan, decision,
+                    message=f"compaction snapshot could not be built: {exc}",
+                    inbox_flushed=inbox_flushed,
+                )
+            return False
+        snapshot["inbox_flushed"] = bool(inbox_flushed)
+
+        request = (
+            parent.child("context.compaction.requested", snapshot)
+            if parent is not None
+            else Event.create(
+                "context.compaction.requested", snapshot,
+                session_id=self.session_id, trace_id=self.state.trace_id,
+            )
         )
+        # T3: the lock exists before the WAL fact becomes visible.
+        self.state.pending_compaction = {
+            "request_id": request.id,
+            "from_index": snapshot["from_index"],
+            "to_index": snapshot["to_index"],
+            "source_digest": snapshot["source_digest"],
+            "range_digest": snapshot["range_digest"],
+            "reason": snapshot["reason"],
+            "stability": snapshot["stability"],
+            "target_tokens": snapshot["target_tokens"],
+            "range_tokens": snapshot["range_tokens"],
+        }
+        self._tick()
+        try:
+            await self._publish(request)
+        except asyncio.CancelledError:
+            self.state.pending_compaction = None
+            raise
+        except BusError as exc:
+            # No start fact was committed: the transaction never began.  Do not
+            # fabricate a ``failed`` terminal (spec §9.2 / design §4.6).
+            self.state.pending_compaction = None
+            self._tick()
+            await self._compaction_prepare_failed(
+                parent, plan, decision, code=exc.code, message=str(exc),
+                inbox_flushed=inbox_flushed,
+            )
+            return False
+        return True
 
     # -- tool-output reduction transaction (spec §8.3) ---------------------
     def _pick_reduction_candidate(self, plan) -> Optional[dict]:
@@ -1574,6 +2250,8 @@ class Agent:
         inbox_flushed: bool,
     ) -> bool:
         """Publish one reduction request and install its lock (spec §8.3)."""
+        if self.state.pending_compaction is not None:
+            return False  # reduction and compaction locks are mutually exclusive
         policy = self.context_policy
         content = candidate["content"]
         request = Event.create(
@@ -1693,7 +2371,14 @@ class Agent:
 
     async def _after_reduction(self, ev: Event) -> None:
         """Continue the interrupted flow: manual, overflow, or a new intent."""
-        if self._replaying or self.state.phase != phases.THINKING:
+        if (
+            self._replaying
+            or self.state.phase != phases.THINKING
+            or self.state.pending_compaction is not None
+        ):
+            # A late reduction may land while a compaction transaction is
+            # frozen; the view change is handled by the commit stability check,
+            # never by starting a second transaction over the live lock.
             return
         policy = self.context_policy
         if self._manual_cycle and self._manual_decision is not None:
@@ -1852,6 +2537,7 @@ class Agent:
         if decision.reason == "manual":
             self._manual_cycle = False
             self._manual_decision = None
+            self._reset_cycle_marks()
             self._flush_inbox()
             if phases.can_transition(self.state.phase, phases.IDLE):
                 self.state.set_phase(phases.IDLE)
@@ -1879,6 +2565,7 @@ class Agent:
         if decision.reason == "manual":
             self._manual_cycle = False
             self._manual_decision = None
+            self._reset_cycle_marks()
             self._flush_inbox()
             if phases.can_transition(self.state.phase, phases.IDLE):
                 self.state.set_phase(phases.IDLE)
@@ -2062,7 +2749,13 @@ class Agent:
         else:
             trace_id = events[0].trace_id if events else uuid7()
             state = AgentState(session_id=session_id, trace_id=trace_id)
-        agent.state = await cls.replay_state(state, events)
+        agent.state = await cls.replay_state(
+            state, events,
+            ctx_builder=agent.ctx_builder,
+            schemas=agent._schemas_provider,
+            tools_schema=tuple(agent._static_schemas),
+            context_policy=agent.context_policy,
+        )
         # Unclosed context-prepare transactions do not survive a restart; their
         # terminals (if any) were already reduced from the WAL.
         agent.state.pending_compaction = None
@@ -2072,13 +2765,33 @@ class Agent:
         return agent
 
     @classmethod
-    async def replay_state(cls, state: AgentState, events: Sequence[Event]) -> AgentState:
-        """Apply committed events to ``state`` without publishing or snapshotting."""
+    async def replay_state(
+        cls,
+        state: AgentState,
+        events: Sequence[Event],
+        *,
+        ctx_builder: Optional[ContextBuilder] = None,
+        schemas=None,
+        tools_schema: Sequence = (),
+        context_policy: Optional[ContextPolicy] = None,
+    ) -> AgentState:
+        """Apply committed events to ``state`` without publishing or snapshotting.
+
+        Commit validation needs the *same* builder/tool surface the live session
+        used (P9 / K10): pass ``ctx_builder`` / ``schemas`` / ``tools_schema``
+        when replaying a compacting session.  With none supplied the default
+        pass-through builder is used, which is enough for legacy WALs whose
+        records carry no stability digests.
+        """
         replay = cls(
             None,
             session_id=state.session_id,
             auto_subscribe=False,
             replay=True,
+            ctx_builder=ctx_builder,
+            schemas=schemas,
+            tools_schema=tools_schema,
+            context_policy=context_policy,
         )
         replay.state = state
         for ev in events:
@@ -2159,13 +2872,20 @@ class Agent:
         elif etype == "agent.resumed":
             await self.on_resumed(ev)
         elif etype == "context.compaction.requested":
-            # Live flushes before building the compaction range; replay must do
-            # the same or ``applied.valid_range`` diverges (§7.6).
-            self._flush_inbox()
+            # The snapshot itself never flushes; the caller records whether its
+            # plan already included ``step_inbox`` (pressure flushes in
+            # ``_intent``, overflow recovery deliberately does not).  Legacy
+            # entries had flushed before publishing, hence the default.
+            if ev.payload.get("inbox_flushed", True):
+                self._flush_inbox()
             self.state.observe(ev)
         elif etype == "context.compaction.applied":
-            self._flush_inbox()
+            # Do not flush before validation: a view-stable transaction was
+            # computed while buffered input was still in step_inbox.  The
+            # subsequent llm.request replay performs the live flush.
             await self.on_compaction_applied(ev)
+        elif etype == "context.compaction.failed":
+            await self.on_compaction_failed(ev)
         elif etype == "context.reduction.requested":
             # Reconstruct the live lock so applied/failed are validated with
             # exactly the same values as in the live reducer (K10).

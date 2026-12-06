@@ -31,6 +31,10 @@ from ..runtime.state import phases
 STREAMING_LIMIT = 4 * 1024
 #: Maximum characters of tool args / output inlined into a view frame (§6.9).
 PREVIEW_LIMIT = 2 * 1024
+#: A compaction summary is the payload a client needs to explain the derived
+#: view, so it is kept inline far beyond the generic tool preview cap; only an
+#: oversized summary is truncated (and marked) by this limit.
+COMPACTION_SUMMARY_LIMIT = 64 * 1024
 #: Deterministic retention of terminal background tasks in the view.  Mirrors
 #: ``AgentState``'s fixed reducer constant so history replay agrees (§15.1).
 PROJECTOR_BACKGROUND_RETAIN = 32
@@ -937,24 +941,73 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
 
     elif etype == "context.compaction.requested":
         frames.append(ProjectedFrame("compaction.started", {
+            "request_id": event.id,
             "from_index": payload.get("from_index"),
             "to_index": payload.get("to_index"),
             "target_tokens": payload.get("target_tokens"),
             "source_digest": payload.get("source_digest"),
-        }))
-
-    elif etype == "context.compaction.applied":
-        frames.append(ProjectedFrame("compaction.applied", {
-            "from_index": payload.get("from_index"),
-            "to_index": payload.get("to_index"),
-            "summary": _preview_text(payload.get("summary", "") or ""),
-            "summary_ref": payload.get("summary_ref"),
-            "tokens": payload.get("tokens"),
-            "summarizer": payload.get("summarizer"),
-            "fallback": bool(payload.get("fallback", False)),
-            "error_info": _as_error_info(payload),
+            "reason": payload.get("reason"),
+            "stability": payload.get("stability"),
         }))
         phase = phases.THINKING
+
+    elif etype == "context.compaction.applied":
+        manual = payload.get("reason") == "manual"
+        frames.append(ProjectedFrame("compaction.applied", {
+            "request_id": payload.get("request_id"),
+            "from_index": payload.get("from_index"),
+            "to_index": payload.get("to_index"),
+            "summary": _preview_text(
+                payload.get("summary", "") or "",
+                COMPACTION_SUMMARY_LIMIT,
+            ),
+            "summary_ref": payload.get("summary_ref"),
+            "tokens": payload.get("tokens"),
+            "range_tokens": payload.get("range_tokens"),
+            "checkpoint_tokens": payload.get("checkpoint_tokens"),
+            "freed_tokens": payload.get("freed_tokens"),
+            "summarizer": payload.get("summarizer"),
+            "fallback": bool(payload.get("fallback", False)),
+            "reason": payload.get("reason"),
+            "stability": payload.get("stability"),
+            "error_info": _as_error_info(payload),
+        }))
+        phase = phases.IDLE if manual else phases.THINKING
+
+    elif etype == "context.compaction.failed":
+        info = _as_error_info(payload)
+        frames.append(ProjectedFrame("compaction.failed", {
+            "request_id": payload.get("request_id"),
+            "from_index": payload.get("from_index"),
+            "to_index": payload.get("to_index"),
+            "stage": payload.get("stage"),
+            "code": payload.get("code"),
+            "reason": payload.get("reason"),
+            "stability": payload.get("stability"),
+            "retryable": bool(payload.get("retryable", False)),
+            "view_changed": bool(payload.get("view_changed", False)),
+            "error_info": info,
+        }))
+        if payload.get("reason") == "manual":
+            phase = phases.IDLE
+        last_error = info
+
+    elif etype == "context.reduction.failed":
+        # A manual request can fail during its reduction sub-step before any
+        # compaction start fact exists; the failure must still be visible
+        # (spec §7.7 / design §8.5).
+        info = _as_error_info(payload)
+        frames.append(ProjectedFrame("reduction.failed", {
+            "request_id": payload.get("request_id"),
+            "message_index": payload.get("message_index"),
+            "tool_call_id": payload.get("tool_call_id"),
+            "stage": payload.get("stage"),
+            "code": payload.get("code"),
+            "retryable": bool(payload.get("retryable", False)),
+            "view_changed": bool(payload.get("view_changed", False)),
+            "error_info": info,
+        }))
+        last_error = info
 
     elif etype.startswith("system.plugin."):
         frames.append(ProjectedFrame("notice", {
@@ -1062,6 +1115,7 @@ def snapshot_payload(state: ProjectorState) -> dict:
 
 
 __all__ = [
+    "COMPACTION_SUMMARY_LIMIT",
     "PREVIEW_LIMIT",
     "PROJECTOR_BACKGROUND_RETAIN",
     "ProjectedFrame",

@@ -51,6 +51,8 @@ FEATURES: tuple = (
     "history",
     "subagents",
     "context",
+    # Explicit context compaction on an idle session (compaction spec §14.2).
+    "context.compact",
     "modes",
     "plugins",
     # v0.3: the gateway understands plugin.enable/disable.  Whether it accepts
@@ -91,6 +93,7 @@ KNOWN_COMMANDS: frozenset = frozenset(
         "history.read",
         "artifact.read",
         "session.context",
+        "session.compact",
         "session.tasks",
         "session.task.stop",
         "mode.list",
@@ -391,6 +394,24 @@ def validate_command(cmd: "Command") -> None:
             raise _bad("session.context.include_messages must be a boolean")
         _integer(args, "offset", minimum=0)
         _integer(args, "limit", minimum=1, maximum=MAX_CONTEXT_PAGE)
+        return
+
+    if cmd.name == "session.compact":
+        if command_session_id(cmd) is None:
+            raise _bad("session.compact requires session_id")
+        extra = set(args) - {"session_id", "reason"}
+        if extra:
+            raise _bad(
+                "session.compact takes only 'reason'",
+                unexpected=sorted(extra),
+            )
+        reason = args.get("reason")
+        if reason is not None and (
+            not isinstance(reason, str) or len(reason) > 200
+        ):
+            raise _bad(
+                "session.compact.reason must be a string of at most 200 characters"
+            )
         return
 
     if cmd.name == "session.tasks":
