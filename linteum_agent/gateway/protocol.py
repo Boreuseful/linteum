@@ -55,6 +55,8 @@ FEATURES: tuple = (
     "context.compact",
     # v2: reduction frames, summary artifacts/history, context policy block.
     "context.compact.v2",
+    # Phase 3: undo the latest compaction record (reductions stay applied).
+    "context.compact.manage",
     "modes",
     "plugins",
     # v0.3: the gateway understands plugin.enable/disable.  Whether it accepts
@@ -97,6 +99,7 @@ KNOWN_COMMANDS: frozenset = frozenset(
         "session.context",
         "session.compact",
         "session.compactions",
+        "session.compaction.delete_last",
         "session.tasks",
         "session.task.stop",
         "mode.list",
@@ -438,6 +441,22 @@ def validate_command(cmd: "Command") -> None:
         request_id = _string(args, "request_id")
         if request_id is not None and len(request_id) > 128:
             raise _bad("session.compactions.request_id is too long")
+        return
+
+    if cmd.name == "session.compaction.delete_last":
+        if command_session_id(cmd) is None:
+            raise _bad("session.compaction.delete_last requires session_id")
+        extra = set(args) - {"session_id", "request_id"}
+        if extra:
+            raise _bad(
+                "session.compaction.delete_last takes only 'request_id'",
+                unexpected=sorted(extra),
+            )
+        request_id = _string(args, "request_id")
+        if request_id is not None and len(request_id) > 200:
+            raise _bad(
+                "session.compaction.delete_last.request_id is too long"
+            )
         return
 
     if cmd.name == "session.tasks":

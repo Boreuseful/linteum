@@ -543,6 +543,12 @@ class _Renderer:
                 f"view_changed={bool(payload.get('view_changed', False))}"
                 + (f" {info.get('message')}" if info.get("message") else "")
             )
+        elif name == "compaction.removed":
+            self.print(
+                f"[context] compaction removed "
+                f"request_id={payload.get('request_id')} "
+                f"range={payload.get('from_index')}..{payload.get('to_index')}"
+            )
         elif name == "artifact.chunk":
             chunk = payload.get("chunk") or payload
             ref = chunk.get("ref")
@@ -697,6 +703,7 @@ commands:
   /history [limit]              read recent history
   /compact                      compact the context now
   /compactions [limit]          list recent compaction records
+  /compactions undo [id]        undo the latest compaction record
   /summary [request_id]         show a compaction summary
   /context                      show context policy and compaction state
   /mode                         list available modes
@@ -843,6 +850,61 @@ async def _show_compactions(
             )
 
 
+async def _undo_compaction(
+    client: AgentClient, renderer: _Renderer, session_id: str,
+    request_id: Optional[str] = None,
+) -> None:
+    """Send the undo command, confirming first when no id was given.
+
+    An explicit ``request_id`` is treated as confirmation (phase-3 §7.1).  The
+    prompt and the success note both say that tool-output reductions remain in
+    effect: undo only removes the checkpoint summary overlay.
+    """
+    if request_id is None:
+        renderer.print(
+            "Undo the latest compaction? The summary is removed from future "
+            "requests; past replies and trimmed tool output stay as they are. "
+            "[y/N] ",
+            end="",
+        )
+        answer = await asyncio.to_thread(input)
+        if answer.strip().lower() not in ("y", "yes"):
+            renderer.print("[context] compaction undo cancelled")
+            return
+    try:
+        result = await client.delete_last_compaction(
+            session_id, request_id=request_id,
+        )
+    except ClientError as exc:
+        if exc.code == "E_BUSY":
+            renderer.print("[context] session is busy")
+            return
+        raise
+    if result.get("removed"):
+        renderer.print(
+            "[context] compaction removal accepted "
+            f"(request_id={result.get('request_id')})"
+        )
+        renderer.print("[context] tool output reductions remain in effect")
+        return
+    reason = result.get("reason")
+    if reason == "none":
+        renderer.print("[context] no compaction to undo")
+    elif reason == "not_latest":
+        renderer.print(
+            "[context] compaction not latest "
+            f"(latest={result.get('latest') or 'unknown'}); run /compactions"
+        )
+    elif reason == "publish_failed":
+        renderer.print(
+            "[context] compaction removal failed to publish; nothing changed"
+        )
+    else:
+        renderer.print(
+            f"[context] compaction removal rejected: {reason or 'unknown'}"
+        )
+
+
 async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> None:
     renderer.print(f"session {session_id} — /help for commands")
     while True:
@@ -911,6 +973,26 @@ async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> No
                         f"{result.get('reason') or 'unknown'}"
                     )
             elif line.startswith("/compactions"):
+                parts = line.split()
+                if len(parts) > 1 and parts[1] == "undo":
+                    if len(parts) > 3:
+                        renderer.print("usage: /compactions undo [request_id]")
+                        continue
+                    if not _feature_enabled(client, "context.compact.manage"):
+                        renderer.print(
+                            "[context] server does not support compaction undo"
+                        )
+                        continue
+                    if renderer.compaction_active:
+                        renderer.print(
+                            "[context] session is busy; wait for compaction to finish"
+                        )
+                        continue
+                    request_id = parts[2] if len(parts) == 3 else None
+                    await _undo_compaction(
+                        client, renderer, session_id, request_id,
+                    )
+                    continue
                 if not _feature_enabled(client, "context.compact.v2"):
                     renderer.print(
                         "[context] gateway does not expose compaction history"

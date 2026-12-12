@@ -315,6 +315,17 @@ class AgentClient:
             "session.compact", {"reason": reason}, session_id=session_id,
         )
 
+    async def delete_last_compaction(
+        self, session_id: str, *, request_id: Optional[str] = None,
+    ) -> dict:
+        """Undo the latest compaction record (phase-3 design §4.2)."""
+        args = {"session_id": session_id}
+        if request_id is not None:
+            args["request_id"] = request_id
+        return await self.command(
+            "session.compaction.delete_last", args, session_id=session_id,
+        )
+
     async def compactions(
         self,
         session_id: str,

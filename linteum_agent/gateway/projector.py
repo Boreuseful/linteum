@@ -1035,6 +1035,16 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
                 phase = phases.IDLE
             last_error = info
 
+    elif etype == "context.compaction.removed":
+        request_id = payload.get("request_id")
+        if isinstance(request_id, str) and request_id:
+            frames.append(ProjectedFrame("compaction.removed", {
+                "request_id": request_id,
+                "from_index": payload.get("from_index"),
+                "to_index": payload.get("to_index"),
+                "reason": payload.get("reason"),
+            }))
+
     elif etype == "context.reduction.requested":
         frames.append(ProjectedFrame("reduction.started", {
             "request_id": event.id,

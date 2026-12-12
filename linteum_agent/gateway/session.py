@@ -559,7 +559,7 @@ class SessionGateway:
         if self.read_only and cmd.name in (
             "user.message", "user.interrupt", "agent.resume",
             "session.mode.set", "session.profile.set", "session.compact",
-            "session.task.stop",
+            "session.compaction.delete_last", "session.task.stop",
         ):
             raise GatewayError(
                 E_SESSION_LOCKED,
@@ -626,6 +626,8 @@ class SessionGateway:
                 return await self._compact(cmd)
             if cmd.name == "session.compactions":
                 return await self._compactions(cmd)
+            if cmd.name == "session.compaction.delete_last":
+                return await self._delete_last_compaction(cmd)
             if cmd.name == "session.tasks":
                 return self._tasks_result()
             if cmd.name == "session.task.stop":
@@ -955,6 +957,63 @@ class SessionGateway:
                 context={"key": exc.key},
             ) from exc
         return {"session_id": self.session_id, **dict(result or {})}
+
+    async def _delete_last_compaction(self, cmd: Command) -> dict:
+        """Undo the latest compaction record (phase-3 design §4.3).
+
+        Busy is checked against the projected phase and this gateway's input
+        queue first; the Agent repeats the check under its reducer lock and its
+        ``busy`` result is mapped to ``E_BUSY`` rather than ``removed:false``.
+        """
+        async with self._input_lock:
+            busy = (
+                self._state.phase != phases.IDLE
+                or bool(self._input_queue)
+                or self._published_input_pending
+            )
+        if busy:
+            raise GatewayError(
+                E_BUSY,
+                "session is busy",
+                retryable=True,
+                location=LOCATION_SESSION,
+                context={"phase": self._state.phase},
+            )
+        try:
+            result = await self.host.remove_last_compaction(
+                self.session_id, request_id=cmd.args.get("request_id"),
+            )
+        except LookupError as exc:
+            raise GatewayError(
+                E_SESSION_NOT_FOUND,
+                f"session not found: {self.session_id!r}",
+                location=LOCATION_SESSION,
+            ) from exc
+        except ConfigError as exc:
+            raise GatewayError(
+                exc.code if str(exc.code).startswith("E_") else E_INTERNAL,
+                str(exc),
+                location=LOCATION_SESSION,
+                retryable=exc.code == "E_CONTEXT_COMPACTION_BUSY",
+                context={"key": exc.key},
+            ) from exc
+
+        result = dict(result or {})
+        if result.get("reason") == "busy":
+            raise GatewayError(
+                E_BUSY,
+                "session is busy",
+                retryable=True,
+                location=LOCATION_SESSION,
+                context={"phase": self._state.phase},
+            )
+        if result.get("reason") == "replay":
+            raise GatewayError(
+                E_INTERNAL,
+                "session is replaying",
+                location=LOCATION_SESSION,
+            )
+        return {"session_id": self.session_id, **result}
 
     async def _approval_decide(self, cmd: Command, connection: "ClientConnection") -> dict:
         call_id = cmd.args["call_id"]

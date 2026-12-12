@@ -190,6 +190,7 @@ class Agent:
             ("agent.resumed", self.on_resumed),
             ("context.compaction.applied", self.on_compaction_applied),
             ("context.compaction.failed", self.on_compaction_failed),
+            ("context.compaction.removed", self.on_compaction_removed),
             # Persistent tool-output reductions (spec §8.3).
             ("context.reduction.applied", self.on_reduction_applied),
             ("context.reduction.failed", self.on_reduction_failed),
@@ -471,6 +472,84 @@ class Agent:
             if self._manual_cycle:
                 self._abort_manual_compaction()
             raise
+
+    async def request_compaction_removal(
+        self, request_id: Optional[str] = None,
+    ) -> dict:
+        """Undo the latest compaction record (phase-3 design §5.1).
+
+        The record is removed under the reducer lock and only then published as
+        ``context.compaction.removed``.  The post-publish ``_tick`` is the first
+        snapshot point: a checkpoint must never capture the deletion before the
+        WAL fact that explains it exists.  On any publish failure the record is
+        restored and the state version/seq stay unchanged.
+        """
+        async with self._reducer_lock:
+            if self._replaying:
+                return {"removed": False, "reason": "replay"}
+            if not self._manual_ready():
+                return {"removed": False, "reason": "busy"}
+            if not self.state.compactions:
+                return {"removed": False, "reason": "none"}
+
+            last = self.state.compactions[-1]
+            if not isinstance(last, dict):
+                return {"removed": False, "reason": "none"}
+            latest_id = last.get("request_id")
+            if not isinstance(latest_id, str) or not latest_id:
+                return {"removed": False, "reason": "none"}
+            if request_id is not None:
+                if (
+                    not isinstance(request_id, str)
+                    or not request_id
+                    or request_id != latest_id
+                ):
+                    return {
+                        "removed": False,
+                        "reason": "not_latest",
+                        "latest": latest_id,
+                    }
+
+            record = dict(last)
+            target_id = latest_id
+            self.state.compactions.pop()
+            event = Event.create(
+                "context.compaction.removed",
+                {
+                    "request_id": target_id,
+                    "from_index": record.get("from_index"),
+                    "to_index": record.get("to_index"),
+                    "reason": "user",
+                },
+                session_id=self.session_id,
+                trace_id=self.state.trace_id,
+            )
+            try:
+                committed = await self.bus.publish(event)
+            except asyncio.CancelledError:
+                self.state.compactions.append(record)
+                raise
+            except BusError:
+                self.state.compactions.append(record)
+                return {"removed": False, "reason": "publish_failed"}
+            except BaseException:
+                # Unexpected publish failures must not leave a popped record
+                # with no WAL fact explaining it.
+                self.state.compactions.append(record)
+                raise
+            if committed is None:
+                self.state.compactions.append(record)
+                return {"removed": False, "reason": "publish_failed"}
+
+            self.state.observe(committed)
+            self.state.note_compaction_terminal(target_id, "applied")
+            self._tick()
+            return {
+                "removed": True,
+                "request_id": target_id,
+                "from_index": record.get("from_index"),
+                "to_index": record.get("to_index"),
+            }
 
     def close(self) -> None:
         """Release the bus subscriptions (alias of :meth:`unsubscribe`)."""
@@ -1152,6 +1231,98 @@ class Agent:
                 self.state.phase, phases.IDLE
             ):
                 self.state.set_phase(phases.IDLE)
+
+    @staticmethod
+    def _removal_index(value) -> Optional[int]:
+        """Parse one removal range endpoint; bools and junk are mismatches."""
+        if isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    def _compaction_record_by_id(self, request_id: str) -> Optional[dict]:
+        for record in self.state.compactions:
+            if isinstance(record, dict) and record.get("request_id") == request_id:
+                return record
+        return None
+
+    def _removal_range_matches(self, payload: dict, record: dict) -> bool:
+        return (
+            self._removal_index(payload.get("from_index"))
+            == self._removal_index(record.get("from_index"))
+            and self._removal_index(payload.get("to_index"))
+            == self._removal_index(record.get("to_index"))
+        )
+
+    async def on_compaction_removed(self, ev: Event) -> None:
+        """Apply one ``context.compaction.removed`` fact (phase-3 §5.2/§5.3).
+
+        The command path already deleted the record and recorded the terminal,
+        so the live delivery usually only confirms it.  A directly published
+        event (or a WAL replay) takes the same checks and performs the delete
+        itself.  Only the latest record may be removed: deleting a middle range
+        would break the continuity invariant.
+        """
+        if not self._mine(ev):
+            return
+        payload = ev.payload if isinstance(ev.payload, dict) else {}
+        request_id = payload.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            self._divergence(ev, "removal has no request_id")
+            self.state.observe(ev)
+            return
+        if self._replaying:
+            self._replay_compaction_removed(ev, payload, request_id)
+            return
+
+        record = self._compaction_record_by_id(request_id)
+        if record is None:
+            if request_id in self.state.compaction_terminals:
+                # Command path already deleted it, or a WAL tail duplicate:
+                # this is an idempotent confirmation, not a divergence.
+                self.state.observe(ev)
+                return
+            self._divergence(ev, "removal has no matching compaction record")
+            return
+
+        last = self.state.compactions[-1] if self.state.compactions else None
+        if last is None or last.get("request_id") != request_id:
+            self._divergence(ev, "removal targets a non-latest record")
+            return
+        if not self._removal_range_matches(payload, record):
+            self._divergence(ev, "removal range does not match the record")
+            return
+
+        self.state.observe(ev)
+        self.state.compactions.pop()
+        # Keep the terminal as "applied": a late duplicate ``applied`` must not
+        # recreate the record in either live or replay mode.
+        self.state.note_compaction_terminal(request_id, "applied")
+
+    def _replay_compaction_removed(
+        self, ev: Event, payload: dict, request_id: str,
+    ) -> None:
+        """Replay one removal with the same logical checks as live."""
+        self.state.observe(ev)
+        record = self._compaction_record_by_id(request_id)
+        if record is None:
+            if request_id in self.state.compaction_terminals:
+                return  # checkpoint already includes the deletion
+            self._divergence(ev, "removal has no matching compaction record")
+            return
+
+        last = self.state.compactions[-1] if self.state.compactions else None
+        if last is None or last.get("request_id") != request_id:
+            self._divergence(ev, "removal targets a non-latest record")
+            return
+        if not self._removal_range_matches(payload, record):
+            self._divergence(ev, "removal range does not match the record")
+            return
+
+        self.state.compactions.pop()
+        self.state.note_compaction_terminal(request_id, "applied")
 
     async def on_compaction_failed(self, ev: Event) -> None:
         """Reduce a failed terminal: clear the matching lock, then continue."""
@@ -2892,6 +3063,8 @@ class Agent:
             await self.on_compaction_applied(ev)
         elif etype == "context.compaction.failed":
             await self.on_compaction_failed(ev)
+        elif etype == "context.compaction.removed":
+            await self.on_compaction_removed(ev)
         elif etype == "context.reduction.requested":
             # Reconstruct the live lock so applied/failed are validated with
             # exactly the same values as in the live reducer (K10).
@@ -2940,7 +3113,7 @@ class Agent:
                 self.state.set_phase(phases.THINKING)
 
     async def _close_half_round(self, *, pending_approvals: Sequence[str] = ()) -> None:
-        """Close a round interrupted by a process restart (no provider call).
+        """Close a round interrupted by a process restart (no model call).
 
         Approval-gated calls are special: their ``tool.call.requested`` fact is
         still valid and the human decision will arrive after the restart, so the

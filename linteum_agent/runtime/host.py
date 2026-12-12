@@ -2398,6 +2398,33 @@ class AgentHost:
             )
         return await agent.request_compaction(reason=reason or "manual")
 
+    async def remove_last_compaction(
+        self, session_id: str, *, request_id: Optional[str] = None,
+    ) -> dict:
+        """Undo the latest compaction record on an idle root session.
+
+        The Agent owns the precondition checks and the atomic delete/publish
+        step; this layer enforces root-session ownership and maps a missing
+        live agent to ``E_INTERNAL`` (phase-3 design §4.7).
+        """
+        handle = self._handles.get(session_id)
+        if handle is None:
+            raise SessionNotFound(session_id)
+        if handle.kind != "root":
+            raise ConfigError(
+                "context compaction is only available on root sessions",
+                key="session_id",
+                code="E_CONTEXT_COMPACTION_BUSY",
+            )
+        agent = getattr(handle, "agent", None)
+        if agent is None:
+            raise ConfigError(
+                "session has no live agent",
+                key="session_id",
+                code="E_INTERNAL",
+            )
+        return await agent.request_compaction_removal(request_id=request_id)
+
     def close_session(self, session_id: str) -> None:
         """Detach a session's reducer; durable history stays in the WAL.
 
