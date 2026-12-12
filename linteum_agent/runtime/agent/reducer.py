@@ -21,10 +21,10 @@ import inspect
 import json
 from typing import Optional, Sequence
 
-from ..bus.artifact import NullArtifactStore, hydrate_events
-from ..bus.errors import BusError, ErrorCode
-from ..bus.event import INLINE_LIMIT, Event, uuid7
-from .context import (
+from ...bus.artifact import NullArtifactStore, hydrate_events
+from ...bus.errors import BusError, ErrorCode
+from ...bus.event import INLINE_LIMIT, Event, uuid7
+from ..context import (
     CommitCheck,
     ContextBuilder,
     ContextPolicy,
@@ -36,11 +36,11 @@ from .context import (
     select_range,
     validate_compaction_commit,
 )
-from .errors import ErrorSource, error_info
-from .recovery import assert_supported_compaction_history
-from .reduction import has_reducible_text
-from .state import AgentState, Budget, phases
-from .state.checkpoint import Checkpointer
+from ..errors import ErrorSource, error_info
+from ..recovery import assert_supported_compaction_history
+from ..reduction import has_reducible_text
+from ..state import AgentState, Budget, phases
+from ..state.checkpoint import Checkpointer
 
 #: Marker appended to a message whose round the user interrupted (§16.3).  It is
 #: written into ``content`` (so it survives into the provider context) and paired

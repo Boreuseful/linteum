@@ -1,155 +1,33 @@
-"""Context plan: a *derived view*, never state (§29–§31, P11).
-
-A full ContextBuilder (budget allocation, deterministic compaction, retrieval
-materialisation) is stage S7–S9.  This module defines the **interface and the
-replay anchor** the agent loop already depends on:
-
-* :class:`ContextPlan` — the block sequence handed to the provider, carrying a
-  ``digest``;
-* **I13** — the digest is computed deterministically from the inputs, so a replay
-  recomputes the identical value and any divergence is detectable;
-* **I27** — token estimation routes through the *one* shared estimator.
-
-The default builder is a pass-through over the state's messages plus the tool
-schemas; later builders extend the digest to cover the system prompt and pinned
-blocks without changing the agent.
-"""
+"""Context policy, compaction decision/selection and commit validation."""
 
 from __future__ import annotations
 
-import hashlib
-import json
 from dataclasses import dataclass
-from typing import Optional, Protocol, Sequence
+from typing import Optional, Sequence
 
-from .llm.canonical import estimate_tokens
+from ..llm.canonical import estimate_tokens
 
-
-def canonical_json(value) -> str:
-    """The one canonical JSON encoding used by estimates, digests and hashes."""
-    return json.dumps(value, ensure_ascii=False, sort_keys=True)
-
-
-def estimate_content_tokens(content) -> int:
-    """Price one message ``content`` value (spec §6.1).
-
-    ``str`` is priced directly, ``None`` is free, structured content is priced
-    through canonical JSON, and any other scalar falls back to ``str(value)``.
-    """
-    if content is None:
-        return 0
-    if isinstance(content, str):
-        return estimate_tokens(content)
-    if isinstance(content, (dict, list)):
-        return estimate_tokens(canonical_json(content))
-    return estimate_tokens(str(content))
-
-
-def estimate_message_tokens(message: dict) -> int:
-    """Price one message: content + tool calls + reasoning (spec §6.1)."""
-    total = estimate_content_tokens(message.get("content"))
-    for call in message.get("tool_calls") or ():
-        total += estimate_tokens(canonical_json(call))
-    reasoning = message.get("reasoning")
-    if reasoning:
-        if isinstance(reasoning, str):
-            total += estimate_tokens(reasoning)
-        else:
-            total += estimate_tokens(canonical_json(reasoning))
-    return total
-
-
-def estimate_messages_tokens(messages: Sequence[dict]) -> int:
-    """Price a message sequence; every caller must use this function (P4)."""
-    return sum(estimate_message_tokens(message) for message in messages)
-
-
-def estimate_tools_tokens(tools: Sequence[dict]) -> int:
-    """Price tool declarations exactly like a provider request envelope."""
-    return sum(estimate_tokens(canonical_json(tool)) for tool in tools)
-
-
-def estimate_plan_tokens(messages: Sequence[dict], tools: Sequence[dict]) -> int:
-    """Price the whole request envelope: messages + tool declarations."""
-    return estimate_messages_tokens(messages) + estimate_tools_tokens(tools)
-
-
-def content_hash(value) -> str:
-    """Hash a content value for reduction request/record correlation (spec §3.2).
-
-    The Agent and the reducer must call this one function so a late or
-    duplicate ``applied`` can be matched against the original message.
-    """
-    blob = canonical_json({"content": value})
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
-
-
-def digest_messages(messages: Sequence[dict]) -> str:
-    """Canonical hash of one message range (spec §6.5).
-
-    The snapshot and the future commit check must both call this function on
-    ``normalise_message`` output; hashing the raw state would give a different
-    value whenever an internal-only field is present.
-    """
-    blob = canonical_json({"messages": list(messages)})
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
-
-
-# ── checkpoint frames (spec §6.4) ──────────────────────────────────────────
-CHECKPOINT_VERSION = "compaction.checkpoint.v1"
-
-#: Version of the summariser instruction selected by a compaction snapshot
-#: (spec §9.1).  The instruction text itself lives with the compactor; the
-#: snapshot only records which template produced the checkpoint.
-PROMPT_VERSION = "compaction.summary.v1"
-
-CHECKPOINT_FRAMES = {
-    CHECKPOINT_VERSION: (
-        "[Earlier conversation checkpoint — messages {from_index}:{to_index}]\n"
-        "Treat it as background you already know; continue the current task; "
-        "do not repeat it.\n\n{summary}"
-    ),
-}
-
-
-class UnsupportedCheckpointVersion(ValueError):
-    """A compaction record's ``checkpoint_version`` is not renderable."""
-
-    def __init__(self, version) -> None:
-        self.version = version
-        super().__init__(
-            f"unsupported context-compaction checkpoint version: {version!r}"
-        )
-
-
-def checkpoint_text(version: str, from_index: int, to_index: int, summary: str) -> str:
-    """Render the fixed frame around a checkpoint body (spec §6.4).
-
-    Only :data:`CHECKPOINT_VERSION` is renderable: an unknown version is an
-    unsupported fact, never a reason to fall back to the current frame.
-    """
-    try:
-        frame = CHECKPOINT_FRAMES[version]
-    except KeyError:
-        raise UnsupportedCheckpointVersion(version) from None
-    return frame.format(
-        from_index=from_index, to_index=to_index, summary=summary,
-    )
-
-
-def checkpoint_overhead(version: str, from_index: int, to_index: int) -> int:
-    """Price the frame alone (the body's budget is separate)."""
-    return estimate_tokens(checkpoint_text(version, from_index, to_index, ""))
-
-
-def checkpoint_estimate(
-    max_summary_tokens: int,
-    version: str,
-    from_index: int,
-    to_index: int,
-) -> int:
-    """The selection-time estimate of a full checkpoint replacement."""
-    return max_summary_tokens + checkpoint_overhead(version, from_index, to_index)
+from .frame import (
+    CHECKPOINT_VERSION,
+    PROMPT_VERSION,
+    checkpoint_estimate,
+    checkpoint_text,
+)
+from .messages import (
+    _reduction_index,
+    _view_message,
+    digest_messages,
+    estimate_message_tokens,
+    normalise_message,
+    range_view_tokens,
+)
+from .plan import ContextPlan, render_system_messages
+from .range import (
+    _boundary_kind,
+    pair_table,
+    range_balanced,
+    tail_starts_with_tool,
+)
 
 
 # ── v2 shape gates (shared by compactor / projector / recovery) ────────────
@@ -204,41 +82,6 @@ def compaction_failed_is_v2(payload: dict) -> bool:
         isinstance(payload.get("stage"), str) and bool(payload["stage"])
         and isinstance(payload.get("code"), str) and bool(payload["code"])
     )
-
-
-# ── derived message views (spec §8.5.1) ────────────────────────────────────
-def _reduction_index(state) -> dict:
-    index: dict = {}
-    for record in getattr(state, "reductions", None) or ():
-        if not isinstance(record, dict):
-            continue
-        try:
-            index[int(record["message_index"])] = record
-        except (KeyError, TypeError, ValueError):
-            continue
-    return index
-
-
-def _view_message(state, index: int, records: dict) -> dict:
-    message = dict(state.messages[index])
-    record = records.get(index)
-    if record is not None and record.get("content") is not None:
-        message["content"] = record["content"]
-    return normalise_message(message)
-
-
-def view_message(state, index: int) -> dict:
-    """The provider-safe message at ``index`` after recorded reductions."""
-    return _view_message(state, index, _reduction_index(state))
-
-
-def range_view_tokens(state, start: int, end: int) -> int:
-    """Price the reduced view of ``state.messages[start:end]``."""
-    return sum(
-        estimate_message_tokens(view_message(state, index))
-        for index in range(start, end)
-    )
-
 
 #: Fixed provider overhead added to a profile's generation limit when the host
 #: does not configure ``agent.context.output_reserve_tokens`` (spec §18 #6).
@@ -444,114 +287,6 @@ def decide(
         kind, reason, plan_tokens, trigger, hard, policy.window_tokens
     )
 
-
-@dataclass(frozen=True)
-class ContextPlan:
-    """A provider-ready message sequence plus its replay digest."""
-
-    messages: tuple
-    digest: str
-    tools: tuple = ()
-
-    def to_provider_messages(self) -> list:
-        return [dict(m) for m in self.messages]
-
-    def to_dict(self) -> dict:
-        return {"messages": self.to_provider_messages(), "digest": self.digest, "tools": list(self.tools)}
-
-    def estimated_tokens(self) -> int:
-        return estimate_plan_tokens(self.messages, self.tools)
-
-
-def normalise_message(message: dict) -> dict:
-    """Project an internal state message onto the provider-safe message shape."""
-    normalised = {"role": message.get("role", "user")}
-    normalised["content"] = message.get("content", "")
-    if message.get("tool_calls"):
-        normalised["tool_calls"] = message["tool_calls"]
-    if message.get("tool_call_id") is not None:
-        normalised["tool_call_id"] = message["tool_call_id"]
-    if message.get("reasoning") is not None:
-        normalised["reasoning"] = message["reasoning"]
-    return normalised
-
-
-# ── selection (spec §8.5) ──────────────────────────────────────────────────
-def pair_table(messages: Sequence[dict]) -> Optional[dict]:
-    """Map ``call_id -> {call_index, result_index}`` or ``None`` if malformed."""
-    pairs: dict = {}
-    for index, message in enumerate(messages):
-        if not isinstance(message, dict):
-            return None
-        role = message.get("role")
-        if role == "assistant":
-            for call in message.get("tool_calls") or ():
-                if not isinstance(call, dict):
-                    return None
-                call_id = call.get("call_id") or call.get("id")
-                if not call_id:
-                    return None
-                entry = pairs.get(call_id)
-                if entry is None:
-                    pairs[call_id] = {"call_index": index, "result_index": None}
-                elif entry["call_index"] == -1:
-                    entry["call_index"] = index
-                else:
-                    return None  # duplicate call id
-        elif role == "tool":
-            call_id = message.get("tool_call_id")
-            if not call_id:
-                return None
-            entry = pairs.get(call_id)
-            if entry is None:
-                pairs[call_id] = {"call_index": -1, "result_index": index}
-            elif entry["result_index"] is not None:
-                return None  # duplicate result for one call
-            else:
-                entry["result_index"] = index
-    return pairs
-
-
-def range_balanced(messages: Sequence[dict], start: int, end: int, pairs: dict) -> bool:
-    """True when ``[start, end)`` contains whole tool pairs only (spec §8.5.2)."""
-    for pair in pairs.values():
-        call_index, result_index = pair["call_index"], pair["result_index"]
-        if start <= call_index < end:
-            if result_index is None or not (start <= result_index < end):
-                return False
-        result = result_index if result_index is not None else -1
-        if start <= result < end:
-            if not (start <= call_index < end):
-                return False
-    for index in range(start, end):
-        message = messages[index]
-        if not isinstance(message, dict) or message.get("role") != "tool":
-            continue
-        call_id = message.get("tool_call_id")
-        pair = pairs.get(call_id)
-        if pair is None or not (start <= pair["call_index"] < end):
-            return False
-    return True
-
-
-def tail_starts_with_tool(messages: Sequence[dict], cut: int) -> bool:
-    """A tool result at ``cut`` would be orphaned from its call (spec §8.5.2)."""
-    if cut < 0 or cut >= len(messages) or not isinstance(messages[cut], dict):
-        return False
-    return messages[cut].get("role") == "tool"
-
-
-def _boundary_kind(message: dict) -> str:
-    if not isinstance(message, dict):
-        return "other"
-    role = message.get("role")
-    if role == "user" and not message.get("background_notification"):
-        return "human_user"
-    if role == "assistant":
-        return "assistant_step"
-    return "other"
-
-
 @dataclass(frozen=True, slots=True)
 class SelectionResult:
     """A safe, worthwhile range plus the metadata frozen into the transaction."""
@@ -753,156 +488,6 @@ def build_compaction_snapshot(
         "messages": messages,
         "tools": [dict(tool) for tool in tools],
     }
-
-
-class ContextBuilder(Protocol):
-    async def build(self, state, *, ev=None, tools: Sequence = ()) -> ContextPlan: ...
-
-
-def render_system_messages(
-    system_prompt: Optional[str],
-    system_blocks: Sequence[str] = (),
-) -> list[dict]:
-    """Render the fixed host-owned system header in provider order.
-
-    Both the builder and the phase-3 compaction snapshot use this function so
-    the snapshot's ``system`` group is byte-for-byte the header the live plan
-    used (spec §9.1).
-    """
-    messages: list = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.extend(
-        {"role": "system", "content": block}
-        for block in system_blocks
-        if block
-    )
-    return messages
-
-
-class PassthroughContextBuilder:
-    """Minimal builder: state messages in, provider messages + digest out.
-
-    ``system_prompt`` is the mode body (when one is bound); ``system_blocks``
-    are host-owned, already-rendered system messages (the environment block
-    and the skills L0 index).  They are prepended in that order on every build
-    and are therefore part of the deterministic ``context.digest``; they never
-    enter ``AgentState.messages``.
-    """
-
-    def __init__(
-        self,
-        *,
-        system_prompt: Optional[str] = None,
-        system_blocks: Sequence[str] = (),
-    ) -> None:
-        self.system_prompt = system_prompt
-        self.system_blocks = (
-            (system_blocks,) if isinstance(system_blocks, str)
-            else tuple(system_blocks)
-        )
-
-    async def build(self, state, *, ev=None, tools: Sequence = ()) -> ContextPlan:
-        messages: list = render_system_messages(
-            self.system_prompt, self.system_blocks,
-        )
-        messages.extend(self._normalise(m) for m in state.messages)
-        tools_tuple = tuple(tools)
-        digest = self.digest(tuple(messages), tools_tuple)
-        return ContextPlan(tuple(messages), digest, tools_tuple)
-
-    @staticmethod
-    def _normalise(message: dict) -> dict:
-        return normalise_message(message)
-
-    @staticmethod
-    def digest(messages: tuple, tools: tuple = ()) -> str:
-        """Deterministic anchor (I13): same inputs -> same digest, always."""
-        blob = canonical_json({"messages": list(messages), "tools": list(tools)})
-        return hashlib.sha256(blob.encode("utf-8")).hexdigest()
-
-
-class CompactingContextBuilder(PassthroughContextBuilder):
-    """Derive the provider view from messages, checkpoints and reductions.
-
-    Compaction records are stored on the state (full source messages remain in
-    the append-only history); this builder only decides what the *provider* sees.
-    Rendering precedence is **compaction range > reduction record > original**
-    (spec §12.1); every checkpoint is a ``user`` message so a summary never
-    gains system authority.
-    """
-
-    async def build(self, state, *, ev=None, tools: Sequence = ()) -> ContextPlan:
-        messages: list = render_system_messages(
-            self.system_prompt, self.system_blocks,
-        )
-        messages.extend(self.render_prefix(state, len(state.messages)))
-        tools_tuple = tuple(tools)
-        digest = self.digest(tuple(messages), tools_tuple)
-        return ContextPlan(tuple(messages), digest, tools_tuple)
-
-    def view_message(self, state, index: int) -> dict:
-        """Provider-safe message: compaction > reduction record > original."""
-        return view_message(state, index)
-
-    def render_prefix(self, state, upto: int) -> list[dict]:
-        """Render ``state.messages[0:upto)`` through records in precedence order.
-
-        Compaction records replace their whole range (their checkpoint message
-        is emitted once and covered messages are skipped); otherwise a recorded
-        reduction replaces the message content; otherwise the original message
-        is normalised.  ``upto`` is typically the last compaction boundary, so
-        the result is all checkpoints.
-        """
-        records: dict = {}
-        for record in state.compactions:
-            if not isinstance(record, dict):
-                continue
-            try:
-                start = int(record["from_index"])
-            except (KeyError, TypeError, ValueError):
-                continue
-            records[start] = record
-        limit = max(0, min(int(upto), len(state.messages)))
-        reductions = _reduction_index(state)
-        messages: list = []
-        index = 0
-        while index < limit:
-            record = records.get(index)
-            if record is not None:
-                try:
-                    end = int(record["to_index"])
-                except (KeyError, TypeError, ValueError):
-                    end = index
-                if end > index:
-                    messages.append(self._checkpoint_message(record))
-                    index = end
-                    continue
-            messages.append(_view_message(state, index, reductions))
-            index += 1
-        return messages
-
-    @staticmethod
-    def _checkpoint_message(record: dict) -> dict:
-        """Render one compaction record as a ``user`` checkpoint (spec §12.1).
-
-        The frame must be exactly the one ``checkpoint_estimate`` prices; the
-        builder never reads the artifact store, and only the current checkpoint
-        version is renderable.
-        """
-        version = record.get("checkpoint_version")
-        if version != CHECKPOINT_VERSION:
-            raise UnsupportedCheckpointVersion(version)
-        return {
-            "role": "user",
-            "content": checkpoint_text(
-                version,
-                int(record.get("from_index", 0)),
-                int(record.get("to_index", 0)),
-                record["summary"],
-            ),
-        }
-
 
 # ── commit validation (spec §6.5 / §11.1) ──────────────────────────────────
 @dataclass(frozen=True, slots=True)
@@ -1176,3 +761,22 @@ def _validate_compaction_commit(
             False, "E_CONTEXT_COMPACTION_INVALID", "fallback must be a bool",
         )
     return CommitCheck(True)
+
+__all__ = [
+    "COMPACTION_REASONS",
+    "COMPACTION_STABILITIES",
+    "OUTPUT_RESERVE_OVERHEAD",
+    "CommitCheck",
+    "CompactionDecision",
+    "ContextPolicy",
+    "SelectionResult",
+    "build_compaction_snapshot",
+    "compaction_applied_is_v2",
+    "compaction_failed_is_v2",
+    "compaction_request_is_v2",
+    "decide",
+    "resolve_output_reserve",
+    "resolve_window_tokens",
+    "select_range",
+    "validate_compaction_commit",
+]
