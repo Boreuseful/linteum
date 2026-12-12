@@ -309,6 +309,44 @@ class AgentClient:
             session_id=session_id,
         )
 
+    async def compact(self, session_id: str, *, reason: str = "manual") -> dict:
+        """Accept one manual context compaction (P2 §3.2)."""
+        return await self.command(
+            "session.compact", {"reason": reason}, session_id=session_id,
+        )
+
+    async def compactions(
+        self,
+        session_id: str,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        include_summary: bool = True,
+        include_inflight: bool = True,
+        request_id: Optional[str] = None,
+    ) -> dict:
+        """Read compaction history and summary transport (P2 §3.3)."""
+        args = {
+            "session_id": session_id,
+            "limit": limit,
+            "offset": offset,
+            "include_summary": include_summary,
+            "include_inflight": include_inflight,
+        }
+        if request_id is not None:
+            args["request_id"] = request_id
+        return await self.command(
+            "session.compactions", args, session_id=session_id,
+        )
+
+    async def session_context(self, session_id: str, **kwargs) -> dict:
+        """Read the derived context plan + compaction policy block."""
+        return await self.command(
+            "session.context",
+            {"session_id": session_id, **kwargs},
+            session_id=session_id,
+        )
+
     async def stop_task(
         self, session_id: str, task_id: str, *, reason: Optional[str] = None,
     ) -> dict:

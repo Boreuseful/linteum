@@ -232,6 +232,13 @@ class OpenAIAdapter(BaseAdapter):
 
     # -- streaming ----------------------------------------------------------
     async def astream(self, req: LlmRequest) -> AsyncIterator[LlmChunk]:
+        # ``BaseAdapter.acomplete`` is "a stream of one": this method must
+        # always ask the SDK for an async stream, even when the caller set
+        # ``stream=False``.  Without the override the SDK returns a bare
+        # ``ChatCompletion``/``Response`` object and the accumulator cannot
+        # iterate it (P2's LLMSummarizer is the non-streaming caller).
+        if not req.stream:
+            req = req.replace(stream=True)
         body, _ = self.build_body(req)
         if self.mode == "responses":
             gen = self._astream_responses(req, body)

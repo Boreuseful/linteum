@@ -25,6 +25,11 @@ import json
 from dataclasses import dataclass, field, replace
 from typing import Iterable, Optional
 
+from ..runtime.context import (
+    compaction_applied_is_v2,
+    compaction_failed_is_v2,
+    compaction_request_is_v2,
+)
 from ..runtime.state import phases
 
 #: Maximum bytes of a partial streaming text kept in the snapshot (§B.1).
@@ -140,6 +145,23 @@ def _preview_value(value, limit: int = PREVIEW_LIMIT):
     if len(encoded) <= limit:
         return value
     return {"truncated": True, "preview": encoded[:limit] + "…"}
+
+
+def _non_negative_range(payload: dict) -> bool:
+    """A ``started``/``applied`` range is concrete; only ``failed`` is unknown."""
+    start = payload.get("from_index")
+    end = payload.get("to_index")
+    return (
+        isinstance(start, int) and not isinstance(start, bool)
+        and isinstance(end, int) and not isinstance(end, bool)
+        and 0 <= start < end
+    )
+
+
+def _message_count(payload: dict) -> Optional[int]:
+    if not _non_negative_range(payload):
+        return None
+    return int(payload["to_index"]) - int(payload["from_index"])
 
 
 def _append_partial(current: Optional[str], chunk: str, *,
@@ -940,57 +962,101 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
         }))
 
     elif etype == "context.compaction.requested":
-        frames.append(ProjectedFrame("compaction.started", {
+        if compaction_request_is_v2(payload):
+            frames.append(ProjectedFrame("compaction.started", {
+                "request_id": event.id,
+                "from_index": payload.get("from_index"),
+                "to_index": payload.get("to_index"),
+                "message_count": _message_count(payload),
+                "target_tokens": payload.get("target_tokens"),
+                "range_tokens": payload.get("range_tokens"),
+                "estimated_tokens": payload.get("estimated_tokens"),
+                "source_digest": payload.get("source_digest"),
+                "reason": payload.get("reason"),
+                "stability": payload.get("stability"),
+            }))
+            phase = phases.THINKING
+
+    elif etype == "context.compaction.applied":
+        summary = payload.get("summary")
+        tokens = payload.get("tokens")
+        if (
+            compaction_applied_is_v2(payload)
+            and _non_negative_range(payload)
+            and isinstance(summary, str)
+            and isinstance(tokens, (int, float))
+            and not isinstance(tokens, bool)
+        ):
+            manual = payload.get("reason") == "manual"
+            preview = _preview_text(summary, COMPACTION_SUMMARY_LIMIT)
+            truncated = len(summary) > COMPACTION_SUMMARY_LIMIT \
+                or bool(payload.get("summary_truncated", False))
+            frames.append(ProjectedFrame("compaction.applied", {
+                "request_id": payload.get("request_id"),
+                "from_index": payload.get("from_index"),
+                "to_index": payload.get("to_index"),
+                "message_count": _message_count(payload),
+                "summary": preview,
+                "summary_artifact": payload.get("summary_artifact"),
+                "summary_truncated": truncated,
+                "tokens": tokens,
+                "range_tokens": payload.get("range_tokens"),
+                "checkpoint_tokens": payload.get("checkpoint_tokens"),
+                "freed_tokens": payload.get("freed_tokens"),
+                "summarizer": payload.get("summarizer"),
+                "fallback": bool(payload.get("fallback", False)),
+                "chunks": payload.get("chunks"),
+                "usage": payload.get("usage") or {},
+                "prompt_version": payload.get("prompt_version"),
+                "checkpoint_version": payload.get("checkpoint_version"),
+                "reason": payload.get("reason"),
+                "stability": payload.get("stability"),
+                "error_info": _as_error_info(payload),
+            }))
+            phase = phases.IDLE if manual else phases.THINKING
+
+    elif etype == "context.compaction.failed":
+        if compaction_failed_is_v2(payload):
+            info = _as_error_info(payload)
+            frames.append(ProjectedFrame("compaction.failed", {
+                "request_id": payload.get("request_id"),
+                "from_index": payload.get("from_index"),
+                "to_index": payload.get("to_index"),
+                "message_count": _message_count(payload),
+                "stage": payload.get("stage"),
+                "code": payload.get("code"),
+                "reason": payload.get("reason"),
+                "stability": payload.get("stability"),
+                "retryable": bool(payload.get("retryable", False)),
+                "view_changed": bool(payload.get("view_changed", False)),
+                "error_info": info,
+            }))
+            if payload.get("reason") == "manual":
+                phase = phases.IDLE
+            last_error = info
+
+    elif etype == "context.reduction.requested":
+        frames.append(ProjectedFrame("reduction.started", {
             "request_id": event.id,
-            "from_index": payload.get("from_index"),
-            "to_index": payload.get("to_index"),
-            "target_tokens": payload.get("target_tokens"),
-            "source_digest": payload.get("source_digest"),
+            "message_index": payload.get("message_index"),
+            "tool_call_id": payload.get("tool_call_id"),
             "reason": payload.get("reason"),
-            "stability": payload.get("stability"),
+            "original_tokens": payload.get("original_tokens"),
+            "target_tokens": payload.get("target_tokens"),
         }))
         phase = phases.THINKING
 
-    elif etype == "context.compaction.applied":
-        manual = payload.get("reason") == "manual"
-        frames.append(ProjectedFrame("compaction.applied", {
-            "request_id": payload.get("request_id"),
-            "from_index": payload.get("from_index"),
-            "to_index": payload.get("to_index"),
-            "summary": _preview_text(
-                payload.get("summary", "") or "",
-                COMPACTION_SUMMARY_LIMIT,
+    elif etype == "context.reduction.applied":
+        frames.append(ProjectedFrame("reduction.applied", {
+            "request_id": (
+                payload.get("request_id") or event.cause_id or event.id
             ),
-            "summary_ref": payload.get("summary_ref"),
+            "message_index": payload.get("message_index"),
+            "tool_call_id": payload.get("tool_call_id"),
             "tokens": payload.get("tokens"),
-            "range_tokens": payload.get("range_tokens"),
-            "checkpoint_tokens": payload.get("checkpoint_tokens"),
-            "freed_tokens": payload.get("freed_tokens"),
-            "summarizer": payload.get("summarizer"),
-            "fallback": bool(payload.get("fallback", False)),
-            "reason": payload.get("reason"),
-            "stability": payload.get("stability"),
-            "error_info": _as_error_info(payload),
+            "original_tokens": payload.get("original_tokens"),
+            "reducer": payload.get("reducer"),
         }))
-        phase = phases.IDLE if manual else phases.THINKING
-
-    elif etype == "context.compaction.failed":
-        info = _as_error_info(payload)
-        frames.append(ProjectedFrame("compaction.failed", {
-            "request_id": payload.get("request_id"),
-            "from_index": payload.get("from_index"),
-            "to_index": payload.get("to_index"),
-            "stage": payload.get("stage"),
-            "code": payload.get("code"),
-            "reason": payload.get("reason"),
-            "stability": payload.get("stability"),
-            "retryable": bool(payload.get("retryable", False)),
-            "view_changed": bool(payload.get("view_changed", False)),
-            "error_info": info,
-        }))
-        if payload.get("reason") == "manual":
-            phase = phases.IDLE
-        last_error = info
 
     elif etype == "context.reduction.failed":
         # A manual request can fail during its reduction sub-step before any

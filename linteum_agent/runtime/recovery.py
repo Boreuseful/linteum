@@ -16,6 +16,11 @@ from __future__ import annotations
 from typing import Iterable, Sequence
 
 from ..bus.event import Event
+from .context import (
+    compaction_applied_is_v2,
+    compaction_failed_is_v2,
+    compaction_request_is_v2,
+)
 
 _COMPACTION_TERMINALS = frozenset(
     {"context.compaction.applied", "context.compaction.failed"}
@@ -25,6 +30,42 @@ _REDUCTION_TERMINALS = frozenset(
 )
 
 
+class LegacyCompactionHistoryError(ValueError):
+    """The WAL carries a pre-v1 / early-v1 compaction event."""
+
+    def __init__(self, session_id: str, event):
+        self.session_id = session_id
+        self.event_id = getattr(event, "id", "")
+        self.seq = getattr(event, "seq", 0)
+        self.event_type = getattr(event, "type", "")
+        super().__init__(
+            "session WAL contains pre-v1 context-compaction history "
+            f"({self.event_type} seq={self.seq}); "
+            "start a new session or delete this session"
+        )
+
+
+def assert_supported_compaction_history(
+    events: Iterable[Event], *, session_id: str,
+) -> None:
+    """Reject a session whose WAL has non-v2 compaction facts.
+
+    Shape-only scan: full commit validation stays in the reducer.  A ``failed``
+    terminal is allowed to carry an unknown (``-1``) range because a hydrate
+    failure has no range; it still needs request correlation and stage/code.
+    """
+    for event in events:
+        if event.type == "context.compaction.requested":
+            if not compaction_request_is_v2(event.payload):
+                raise LegacyCompactionHistoryError(session_id, event)
+        elif event.type == "context.compaction.applied":
+            if not compaction_applied_is_v2(event.payload):
+                raise LegacyCompactionHistoryError(session_id, event)
+        elif event.type == "context.compaction.failed":
+            if not compaction_failed_is_v2(event.payload):
+                raise LegacyCompactionHistoryError(session_id, event)
+
+
 def _payload(event: Event) -> dict:
     return event.payload if isinstance(event.payload, dict) else {}
 
@@ -32,13 +73,9 @@ def _payload(event: Event) -> dict:
 def _request_id(event: Event) -> str:
     """Resolve the transaction id of a start fact.
 
-    The event id is the canonical transaction id (spec §3.3); a payload echo is
-    accepted for compatibility with hand-written/legacy WAL entries.
+    The event id is the canonical transaction id (spec §3.3); the payload
+    never carries a second copy of it in v2.
     """
-    payload = _payload(event)
-    request_id = payload.get("request_id")
-    if isinstance(request_id, str) and request_id:
-        return request_id
     return str(getattr(event, "id", "") or "")
 
 
@@ -60,12 +97,8 @@ def _terminal_ids(event: Event) -> set[str]:
 
 
 def _requested_ids(event: Event) -> set[str]:
-    """The transaction id is the event id; tolerate a payload echo too."""
+    """The transaction id is the event id (v2 has no payload echo)."""
     ids = {str(getattr(event, "id", "") or "")}
-    payload = _payload(event)
-    request_id = payload.get("request_id")
-    if isinstance(request_id, str) and request_id:
-        ids.add(request_id)
     ids.discard("")
     return ids
 
@@ -142,4 +175,9 @@ def find_unclosed_reductions(events: Sequence[Event]) -> list[dict]:
     ]
 
 
-__all__ = ["find_unclosed_compactions", "find_unclosed_reductions"]
+__all__ = [
+    "LegacyCompactionHistoryError",
+    "assert_supported_compaction_history",
+    "find_unclosed_compactions",
+    "find_unclosed_reductions",
+]

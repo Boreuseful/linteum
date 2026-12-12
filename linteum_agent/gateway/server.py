@@ -44,6 +44,12 @@ from ..runtime.host import (
     session_profile_explicit,
 )
 from ..runtime.plugins.errors import PluginError, PluginManifestError, PluginNotFound
+from ..runtime.recovery import LegacyCompactionHistoryError
+from ..runtime.state.agent_state import (
+    InvalidCompactionStateError,
+    LegacyCompactionStateError,
+    UnsupportedStateVersionError,
+)
 from .config_scope import LIVE, runtime_scope
 from .errors import (
     E_CONFIG_COMPOSITE_UNSUPPORTED,
@@ -59,6 +65,8 @@ from .errors import (
     E_CONFIG_RANGE,
     E_CONFIG_READONLY,
     E_CONFIG_UNAVAILABLE,
+    E_CONTEXT_COMPACTION_LEGACY_STATE,
+    E_CONTEXT_COMPACTION_STATE_INVALID,
     E_INTERNAL,
     E_PAYLOAD_TOO_LARGE,
     E_PLUGIN_CONFIG,
@@ -481,6 +489,34 @@ class ClientConnection:
         }
 
 
+def _compaction_state_error(exc: Exception) -> GatewayError:
+    """Map a compaction-state compatibility exception to a stable code."""
+    if isinstance(exc, LegacyCompactionStateError):
+        return GatewayError(
+            E_CONTEXT_COMPACTION_LEGACY_STATE, str(exc),
+            location=LOCATION_SERVER, retryable=False,
+            context={
+                "session_id": exc.session_id,
+                "record_index": exc.record_index,
+            },
+        )
+    if isinstance(exc, LegacyCompactionHistoryError):
+        return GatewayError(
+            E_CONTEXT_COMPACTION_LEGACY_STATE, str(exc),
+            location=LOCATION_SERVER, retryable=False,
+            context={
+                "session_id": exc.session_id,
+                "event_id": exc.event_id,
+                "seq": exc.seq,
+                "type": exc.event_type,
+            },
+        )
+    return GatewayError(
+        E_CONTEXT_COMPACTION_STATE_INVALID, str(exc),
+        location=LOCATION_SERVER, retryable=False,
+    )
+
+
 class GatewayServer:
     """Route commands to the catalogue or to one session's gateway."""
 
@@ -662,6 +698,24 @@ class GatewayServer:
             else:
                 connection.send_frame(error_frame(exc))
             self._audit_command(connection, command, "error", started, code=exc.code)
+        except (
+            LegacyCompactionStateError,
+            LegacyCompactionHistoryError,
+            InvalidCompactionStateError,
+            UnsupportedStateVersionError,
+        ) as exc:
+            error = _compaction_state_error(exc)
+            if command is not None:
+                connection.send_result(
+                    CommandResult.failure(command.id, error, name=command.name)
+                )
+            elif request_id:
+                connection.send_result(CommandResult.failure(request_id, error))
+            else:
+                connection.send_frame(error_frame(error))
+            self._audit_command(
+                connection, command, "error", started, code=error.code,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - convert to structured data (P4)
@@ -756,7 +810,8 @@ class GatewayServer:
             session_id = command_session_id(command)
             if command.name in (
                 "session.subscribe", "history.read", "artifact.read",
-                "session.context", "approval.decide", "session.tasks",
+                "session.context", "session.compactions",
+                "approval.decide", "session.tasks",
             ):
                 # A subagent is only reachable through the read-only follow
                 # gateway (which permits ``approval.decide``); a root keeps the
@@ -2065,21 +2120,33 @@ class GatewayServer:
 
     async def _session_delete(self, command: Command) -> dict:
         session_id = command_session_id(command)
-        # Taking the live gateway also takes the lease; a session owned by
-        # another process must not be deleted out from under it.
-        await self._gateway_for(session_id)
-        gateway = self._gateways.pop(session_id, None)
-        if gateway is not None:
-            gateway.broadcast("bye", {"reason": "session deleted"})
-            await gateway.close()
         info = await self.host.get_session_info(session_id)
         if info is None:
             raise GatewayError(
                 E_SESSION_NOT_FOUND, f"session not found: {session_id!r}",
                 location=LOCATION_SERVER,
             )
+        # Take the writer lease only: restoring the Agent would reject a legacy
+        # checkpoint and make the session undeletable.  Another process holding
+        # the lease fails here, before this process closes its own gateway.
+        try:
+            await self.host.acquire_session_lease(session_id)
+        except SessionLocked as exc:
+            raise GatewayError(
+                E_SESSION_LOCKED, str(exc), retryable=True,
+                location=LOCATION_SERVER, context={"owner": exc.owner},
+            ) from exc
+        gateway = self._gateways.pop(session_id, None)
+        if gateway is not None:
+            gateway.broadcast("bye", {"reason": "session deleted"})
+            await gateway.close()
         children = await self.host.list_children(session_id)
-        await self.host.delete_session(session_id)
+        try:
+            await self.host.delete_session(
+                session_id, lease_already_held=True,
+            )
+        finally:
+            self.host.release_session_lease(session_id)
         # Child gateways are independent subscriptions; reclaim them here so a
         # deleted session cannot keep projecting or broadcasting frames.
         for child in children:

@@ -209,6 +209,11 @@ class SessionGateway:
         """
         if self._started or self._closed:
             return self
+        # Legacy compaction facts must be rejected before any frame is shown,
+        # including the read-only attach path that never restores an Agent.
+        assert_supported = getattr(self.host, "assert_session_supported", None)
+        if callable(assert_supported):
+            await assert_supported(self.session_id)
         if not self.read_only or self.follow:
             self._unsub = self.bus.on_any(self._on_event)
 
@@ -619,6 +624,8 @@ class SessionGateway:
                 return await self._context(cmd)
             if cmd.name == "session.compact":
                 return await self._compact(cmd)
+            if cmd.name == "session.compactions":
+                return await self._compactions(cmd)
             if cmd.name == "session.tasks":
                 return self._tasks_result()
             if cmd.name == "session.task.stop":
@@ -884,6 +891,28 @@ class SessionGateway:
             "config_digest": handle.config_digest,
         }
 
+    async def _compactions(self, cmd: Command) -> dict:
+        """Read-only compaction history/summary transport (P2 §3.3)."""
+        args = cmd.args
+        handle = self.host.session(self.session_id)
+        state = handle.agent.state if handle is not None else None
+        result = await self.host.service.compactions(
+            self.session_id,
+            state=state,
+            limit=int(args.get("limit") or 20),
+            offset=int(args.get("offset") or 0),
+            include_summary=bool(args.get("include_summary", True)),
+            include_inflight=bool(args.get("include_inflight", True)),
+            request_id=args.get("request_id"),
+        )
+        # Summary artifacts created by this read must be readable through the
+        # same session gateway (``artifact.read`` checks the produced-ref set).
+        for item in result.get("compactions") or ():
+            ref = item.get("summary_artifact")
+            if isinstance(ref, str) and ref:
+                self._artifact_refs.add(ref)
+        return result
+
     async def _compact(self, cmd: Command) -> dict:
         """Accept one manual compaction (spec §14.2).
 
@@ -987,6 +1016,8 @@ class SessionGateway:
         handle = self.host.session(self.session_id)
         if handle is not None:
             agent = handle.agent
+            state = agent.state
+            policy = getattr(agent, "context_policy", None)
             # ``tools_schema`` is the provider-facing list: for a root it also
             # contains the reserved spawn schema that never enters the registry.
             tools = agent.tools_schema
@@ -1017,6 +1048,12 @@ class SessionGateway:
                     location=LOCATION_SESSION,
                 )
             plan = await self.host.service.context(self.session_id, tools=())
+            state_at = getattr(self.host.service, "state_at", None)
+            state = (
+                await state_at(self.session_id) if callable(state_at) else None
+            )
+            policy_getter = getattr(self.host, "context_policy", None)
+            policy = policy_getter() if callable(policy_getter) else None
             base = {
                 "session_id": self.session_id,
                 "kind": info.kind,
@@ -1028,6 +1065,17 @@ class SessionGateway:
                 "estimated_tokens": plan.estimated_tokens(),
                 "tools": [],
             }
+
+        summary_profile = ""
+        config_getter = getattr(self.host, "current_config", None)
+        if callable(config_getter):
+            try:
+                summary_profile = (
+                    config_getter().agent.context.summary_profile or ""
+                )
+            except Exception:  # noqa: BLE001 - read-only block must not fail
+                summary_profile = ""
+        base["compaction"] = _compaction_context(policy, state, summary_profile)
 
         # Copy only the requested page; a long session's plan can be large.
         messages = plan.messages
@@ -1487,6 +1535,74 @@ class SessionGateway:
                 stack.extend(value.values())
             elif isinstance(value, (list, tuple)):
                 stack.extend(value)
+
+
+def _compaction_context(policy, state, summary_profile: str) -> dict:
+    """Read-only policy/terminal block embedded in ``session.context``."""
+    enabled = bool(policy is not None and getattr(policy, "enabled", False))
+    records = [
+        record for record in getattr(state, "compactions", ())
+        if isinstance(record, dict)
+    ]
+    latest = records[-1] if records else None
+    latest_block = None
+    if latest is not None:
+        try:
+            from_index = int(latest.get("from_index", -1))
+            to_index = int(latest.get("to_index", -1))
+        except (TypeError, ValueError):
+            from_index = to_index = -1
+        latest_block = {
+            "request_id": latest.get("request_id"),
+            "from_index": from_index,
+            "to_index": to_index,
+            "reason": latest.get("reason"),
+            "message_count": (
+                to_index - from_index if 0 <= from_index < to_index else None
+            ),
+            "freed_tokens": latest.get("freed_tokens"),
+        }
+    pending = "idle"
+    if getattr(state, "pending_compaction", None) is not None:
+        pending = "compaction"
+    elif getattr(state, "pending_reduction", None) is not None:
+        pending = "reduction"
+    if policy is None:
+        values = {
+            "window_tokens": 0,
+            "trigger_tokens": 0,
+            "hard_limit_tokens": 0,
+            "compact_to_tokens": 0,
+            "keep_last_messages": 0,
+            "tool_output_max_tokens": 0,
+        }
+    else:
+        values = {
+            "window_tokens": int(getattr(policy, "window_tokens", 0) or 0),
+            "trigger_tokens": int(policy.trigger_tokens) if enabled else 0,
+            "hard_limit_tokens": (
+                int(policy.hard_limit_tokens) if enabled else 0
+            ),
+            "compact_to_tokens": (
+                int(policy.effective_compact_to_tokens) if enabled else 0
+            ),
+            "keep_last_messages": (
+                int(policy.effective_keep_last_messages) if enabled else 0
+            ),
+            "tool_output_max_tokens": int(
+                getattr(policy, "tool_output_max_tokens", 0) or 0
+            ),
+        }
+    return {
+        "enabled": enabled,
+        "policy": "compacting" if enabled else "passthrough",
+        **values,
+        "summary_profile": summary_profile or "",
+        "latest": latest_block,
+        "count": len(records),
+        "reductions": len(getattr(state, "reductions", ()) or ()),
+        "pending": pending,
+    }
 
 
 def _receipt(committed: Optional[Event]) -> dict:

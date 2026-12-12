@@ -97,7 +97,6 @@ def digest_messages(messages: Sequence[dict]) -> str:
 
 # ── checkpoint frames (spec §6.4) ──────────────────────────────────────────
 CHECKPOINT_VERSION = "compaction.checkpoint.v1"
-LEGACY_CHECKPOINT_VERSION = "legacy.v1"
 
 #: Version of the summariser instruction selected by a compaction snapshot
 #: (spec §9.1).  The instruction text itself lives with the compactor; the
@@ -110,15 +109,29 @@ CHECKPOINT_FRAMES = {
         "Treat it as background you already know; continue the current task; "
         "do not repeat it.\n\n{summary}"
     ),
-    LEGACY_CHECKPOINT_VERSION: (
-        "[Earlier conversation summary — messages {from_index}:{to_index}]\n{summary}"
-    ),
 }
 
 
+class UnsupportedCheckpointVersion(ValueError):
+    """A compaction record's ``checkpoint_version`` is not renderable."""
+
+    def __init__(self, version) -> None:
+        self.version = version
+        super().__init__(
+            f"unsupported context-compaction checkpoint version: {version!r}"
+        )
+
+
 def checkpoint_text(version: str, from_index: int, to_index: int, summary: str) -> str:
-    """Render the fixed frame around a checkpoint body (spec §6.4)."""
-    frame = CHECKPOINT_FRAMES.get(version, CHECKPOINT_FRAMES[CHECKPOINT_VERSION])
+    """Render the fixed frame around a checkpoint body (spec §6.4).
+
+    Only :data:`CHECKPOINT_VERSION` is renderable: an unknown version is an
+    unsupported fact, never a reason to fall back to the current frame.
+    """
+    try:
+        frame = CHECKPOINT_FRAMES[version]
+    except KeyError:
+        raise UnsupportedCheckpointVersion(version) from None
     return frame.format(
         from_index=from_index, to_index=to_index, summary=summary,
     )
@@ -137,6 +150,60 @@ def checkpoint_estimate(
 ) -> int:
     """The selection-time estimate of a full checkpoint replacement."""
     return max_summary_tokens + checkpoint_overhead(version, from_index, to_index)
+
+
+# ── v2 shape gates (shared by compactor / projector / recovery) ────────────
+COMPACTION_REASONS = frozenset({"pressure", "overflow", "manual", "model_switch"})
+COMPACTION_STABILITIES = frozenset({"view", "range"})
+
+
+def compaction_request_is_v2(payload: dict) -> bool:
+    """The snapshot has the v2 anchors; no legacy record can satisfy this."""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("stability") not in COMPACTION_STABILITIES:
+        return False
+    if payload.get("reason") not in COMPACTION_REASONS:
+        return False
+    if not isinstance(payload.get("inbox_flushed"), bool):
+        return False
+    if not isinstance(payload.get("range_digest"), str) or not payload["range_digest"]:
+        return False
+    try:
+        start = int(payload.get("from_index", -1))
+        end = int(payload.get("to_index", -1))
+    except (TypeError, ValueError):
+        return False
+    return 0 <= start < end and isinstance(payload.get("messages"), list)
+
+
+def compaction_applied_is_v2(payload: dict) -> bool:
+    """A v2 applied terminal: request id + range anchors + stability."""
+    if not isinstance(payload, dict):
+        return False
+    request_id = payload.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        return False
+    if payload.get("stability") not in COMPACTION_STABILITIES:
+        return False
+    if not isinstance(payload.get("range_digest"), str) or not payload["range_digest"]:
+        return False
+    return True
+
+
+def compaction_failed_is_v2(payload: dict) -> bool:
+    """A v2 failed terminal may have an unknown range (hydrate failure), so it
+    only needs request correlation + stage/code.  Old versions had no failed
+    event at all."""
+    if not isinstance(payload, dict):
+        return False
+    request_id = payload.get("request_id")
+    if not isinstance(request_id, str) or not request_id:
+        return False
+    return (
+        isinstance(payload.get("stage"), str) and bool(payload["stage"])
+        and isinstance(payload.get("code"), str) and bool(payload["code"])
+    )
 
 
 # ── derived message views (spec §8.5.1) ────────────────────────────────────
@@ -820,28 +887,19 @@ class CompactingContextBuilder(PassthroughContextBuilder):
         """Render one compaction record as a ``user`` checkpoint (spec §12.1).
 
         The frame must be exactly the one ``checkpoint_estimate`` prices; the
-        builder never reads the artifact store, so a legacy record that only
-        carries ``summary_ref`` renders the old frame around an empty body.
+        builder never reads the artifact store, and only the current checkpoint
+        version is renderable.
         """
         version = record.get("checkpoint_version")
-        if not version:
-            legacy = False
-            try:
-                legacy = int(record.get("schema", 0) or 0) == 1
-            except (TypeError, ValueError):
-                legacy = True
-            if not record.get("summary") and record.get("summary_ref"):
-                legacy = True  # old oversized summary: no artifact I/O
-            version = (
-                LEGACY_CHECKPOINT_VERSION if legacy else CHECKPOINT_VERSION
-            )
+        if version != CHECKPOINT_VERSION:
+            raise UnsupportedCheckpointVersion(version)
         return {
             "role": "user",
             "content": checkpoint_text(
                 version,
                 int(record.get("from_index", 0)),
                 int(record.get("to_index", 0)),
-                record.get("summary") or "",
+                record["summary"],
             ),
         }
 
@@ -864,7 +922,7 @@ def validate_compaction_commit(
     builder,
     tools: Sequence[dict],
     pending: Optional[dict],
-    checkpoint_version: str,
+    checkpoint_version: Optional[str],
 ) -> CommitCheck:
     """Validate an ``applied`` candidate without touching state or the WAL.
 
@@ -893,7 +951,7 @@ def _validate_compaction_commit(
     builder,
     tools: Sequence[dict],
     pending: Optional[dict],
-    checkpoint_version: str,
+    checkpoint_version: Optional[str],
 ) -> CommitCheck:
     messages = state.messages
     try:
@@ -910,6 +968,16 @@ def _validate_compaction_commit(
     if not isinstance(request_id, str) or not request_id:
         return CommitCheck(
             False, "E_CONTEXT_COMPACTION_INVALID", "request_id is required",
+        )
+    if checkpoint_version != CHECKPOINT_VERSION:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "checkpoint_version is required and must be current",
+        )
+    if payload.get("prompt_version") != PROMPT_VERSION:
+        return CommitCheck(
+            False, "E_CONTEXT_COMPACTION_INVALID",
+            "prompt_version is required and must be current",
         )
 
     # Idempotency: the same transaction or the same range is already recorded.
@@ -1045,7 +1113,7 @@ def _validate_compaction_commit(
             False, "E_CONTEXT_COMPACTION_INVALID",
             f"summary tokens {tokens} != estimated {expected_tokens}",
         )
-    version = checkpoint_version or CHECKPOINT_VERSION
+    version = checkpoint_version
     expected_checkpoint = estimate_tokens(
         checkpoint_text(version, start, end, summary)
     )
@@ -1083,11 +1151,6 @@ def _validate_compaction_commit(
             or not payload.get("summarizer"):
         return CommitCheck(
             False, "E_CONTEXT_COMPACTION_INVALID", "summarizer is required",
-        )
-    if not isinstance(payload.get("prompt_version"), str) \
-            or not payload.get("prompt_version"):
-        return CommitCheck(
-            False, "E_CONTEXT_COMPACTION_INVALID", "prompt_version is required",
         )
     try:
         chunks = int(payload.get("chunks", 0))

@@ -28,6 +28,7 @@ from .context import (
     PROMPT_VERSION,
     canonical_json,
     checkpoint_text,
+    compaction_request_is_v2,
     estimate_message_tokens,
     estimate_messages_tokens,
     estimate_tools_tokens,
@@ -43,6 +44,43 @@ DEFAULT_SUMMARY_TOKENS = 768
 DEFAULT_SUMMARY_INPUT_RATIO = 0.7
 DEFAULT_CHUNK_INPUT_RATIO = 0.6
 DEFAULT_MAX_SUMMARY_CHUNKS = 16
+
+#: The compactor may await an LLM summarizer, so it must not live under the
+#: bus' generic 5 s watchdog.  Mirror ``LLMExecutor``'s long-request budget;
+#: the adapter's own profile timeout still caps one provider call.
+DEFAULT_COMPACTION_HANDLER_TIMEOUT = 600.0
+
+#: Summary transport limits (P2 §3.3 / §8.5): previews stay small, full text is
+#: kept inline up to 64 KiB, and larger bodies get a ``text/markdown`` artifact.
+SUMMARY_PREVIEW_BYTES = 4 * 1024
+SUMMARY_INLINE_LIMIT = 64 * 1024
+SUMMARY_ARTIFACT_MIME = "text/markdown"
+
+
+async def externalise_summary(
+    text: str, artifacts, session_id: str, *,
+    inline_limit: int = SUMMARY_INLINE_LIMIT,
+):
+    """Return ``(preview, artifact_ref, truncated)`` for one summary body.
+
+    The applied event keeps the full text inline (state records are the source
+    of truth); clients use this helper for list/detail reads where a bounded
+    preview plus a Markdown artifact is the contract.
+    """
+    encoded = text.encode("utf-8")
+    if len(encoded) <= inline_limit:
+        return text, None, False
+    preview = encoded[:SUMMARY_PREVIEW_BYTES].decode("utf-8", "ignore")
+    artifact_ref = None
+    if artifacts is not None and getattr(artifacts, "available", False):
+        try:
+            artifact = await artifacts.put(
+                encoded, mime=SUMMARY_ARTIFACT_MIME, session_id=session_id,
+            )
+            artifact_ref = artifact.ref
+        except Exception:  # noqa: BLE001 - the inline preview still renders
+            artifact_ref = None
+    return preview, artifact_ref, True
 
 #: The fixed section structure requested by ``compaction.summary.v1``.  It is a
 #: quality target (linted as a warning), never a hard validation rule (spec
@@ -590,6 +628,7 @@ class ContextCompactor:
         chunk_input_ratio: float = DEFAULT_CHUNK_INPUT_RATIO,
         max_summary_chunks: int = DEFAULT_MAX_SUMMARY_CHUNKS,
         allow_fallback: bool = True,
+        handler_timeout: Optional[float] = DEFAULT_COMPACTION_HANDLER_TIMEOUT,
         artifacts: Optional[ArtifactStore] = None,
         auto_subscribe: bool = True,
     ) -> None:
@@ -599,7 +638,10 @@ class ContextCompactor:
             raise ValueError("chunk_input_ratio must be within (0, 1]")
         if int(max_summary_chunks) < 1:
             raise ValueError("max_summary_chunks must be >= 1")
+        if handler_timeout is not None and float(handler_timeout) <= 0:
+            raise ValueError("handler_timeout must be positive or None")
         self.bus = bus
+        self.handler_timeout = handler_timeout
         self.summarizer = summarizer or DeterministicSummarizer()
         self.fallback_summarizer = fallback_summarizer
         self.summary_input_ratio = float(summary_input_ratio)
@@ -608,6 +650,14 @@ class ContextCompactor:
         self.allow_fallback = bool(allow_fallback)
         chosen = artifacts if artifacts is not None else getattr(bus, "artifacts", None)
         self.artifacts = chosen if chosen is not None else NullArtifactStore()
+        # A summarizer may await an LLM call for tens of seconds.  Declare a
+        # compaction-specific budget so the bus' generic watchdog does not kill
+        # the handler and leave ``pending_compaction`` set without a terminal.
+        register_timeout = getattr(bus, "set_handler_timeout", None)
+        if callable(register_timeout):
+            register_timeout(
+                "context.compaction.requested", handler_timeout,
+            )
         self._unsubscribe = None
         if auto_subscribe:
             self.subscribe()
@@ -625,10 +675,32 @@ class ContextCompactor:
             self._unsubscribe = None
 
     # -- event entry point --------------------------------------------------
+    async def _publish_timeout(self, ev, snapshot: dict, *, stage: str) -> None:
+        """Publish a correlated failure when the bus watchdog timed out.
+
+        A plain cancellation (user/session interrupt) is left to the Agent's
+        cancel terminal; only the watchdog flag means this handler was killed
+        mid-summary.  Without this terminal the Agent keeps
+        ``pending_compaction`` set and the session looks stuck "compacting".
+        """
+        if not getattr(asyncio.current_task(), "_handler_timeout", False):
+            return
+        info = self._error_info(
+            "E_TIMEOUT",
+            "context compaction handler timed out",
+            retryable=True,
+            stage=stage,
+        )
+        await self._publish_failed(
+            ev, snapshot, stage=stage, code="E_TIMEOUT",
+            info=info, retryable=True,
+        )
+
     async def on_request(self, ev) -> None:
         try:
             hydrated = await hydrate_event(ev, self.artifacts)
         except asyncio.CancelledError:
+            await self._publish_timeout(ev, {}, stage="hydrate")
             raise
         except Exception as exc:  # noqa: BLE001 - hydration failure is data
             info = self._error_info(
@@ -645,12 +717,45 @@ class ContextCompactor:
             return
 
         snapshot = hydrated.payload if isinstance(hydrated.payload, dict) else {}
+        if not compaction_request_is_v2(snapshot):
+            # A pre-v1 / early-v1 snapshot has no v2 anchors.  It is not a
+            # summarization request in this contract, so it has no effect.
+            self._emit({
+                "kind": "context.compaction",
+                "level": "warning",
+                "msg": "legacy context compaction snapshot ignored",
+                "session_id": getattr(hydrated, "session_id", ""),
+                "event_id": getattr(hydrated, "id", ""),
+            })
+            return
+        if (
+            snapshot.get("prompt_version") != PROMPT_VERSION
+            or snapshot.get("checkpoint_version") != CHECKPOINT_VERSION
+        ):
+            info = self._error_info(
+                "E_CONTEXT_COMPACTION_INVALID",
+                "context compaction snapshot has unsupported versions",
+                retryable=False,
+                stage="validate",
+            )
+            await self._publish_failed(
+                hydrated, snapshot, stage="validate",
+                code="E_CONTEXT_COMPACTION_INVALID",
+                info=info, retryable=False,
+            )
+            return
         try:
             result, chunks, fallback, usage, original_info = await self._produce(
                 hydrated, snapshot,
             )
         except asyncio.CancelledError:
-            raise  # Agent publishes the cancel terminal (design §5.5.3)
+            # The Agent publishes the user-cancel terminal (design §5.5.3); a
+            # bus watchdog timeout, however, must still produce its own
+            # correlated failure or the transaction would have no terminal.
+            await self._publish_timeout(
+                hydrated, snapshot, stage="summarize",
+            )
+            raise
         except SummaryFailure as exc:
             info = self._error_info(
                 exc.code, str(exc), retryable=exc.retryable, stage=exc.stage,
@@ -687,10 +792,8 @@ class ContextCompactor:
 
     # -- primary / fallback orchestration -----------------------------------
     async def _produce(self, ev, snapshot: dict):
-        prompt_version = str(snapshot.get("prompt_version") or PROMPT_VERSION)
-        checkpoint_version = str(
-            snapshot.get("checkpoint_version") or CHECKPOINT_VERSION
-        )
+        prompt_version = str(snapshot.get("prompt_version") or "")
+        checkpoint_version = str(snapshot.get("checkpoint_version") or "")
         range_tokens = self._range_tokens(snapshot)
         target_tokens = self._target_tokens(snapshot)
         try:
@@ -997,18 +1100,45 @@ class ContextCompactor:
         chunks: int, fallback: bool, usage: dict,
         original_info: Optional[dict],
     ) -> None:
+        checkpoint_version = snapshot.get("checkpoint_version")
+        prompt_version = snapshot.get("prompt_version")
+        if (
+            checkpoint_version != CHECKPOINT_VERSION
+            or prompt_version != PROMPT_VERSION
+        ):
+            info = self._error_info(
+                "E_CONTEXT_COMPACTION_INVALID",
+                "context compaction snapshot has unsupported versions",
+                retryable=False,
+                stage="validate",
+            )
+            await self._publish_failed(
+                ev, snapshot, stage="validate",
+                code="E_CONTEXT_COMPACTION_INVALID",
+                info=info, retryable=False,
+            )
+            return
         try:
             start = int(snapshot.get("from_index", 0))
             end = int(snapshot.get("to_index", 0))
         except (TypeError, ValueError):
             start = end = 0
-        checkpoint_version = str(
-            snapshot.get("checkpoint_version") or CHECKPOINT_VERSION
-        )
         summary_tokens = estimate_tokens(result.text)
         checkpoint_tokens = estimate_tokens(
             checkpoint_text(checkpoint_version, start, end, result.text)
         )
+        summary_artifact = None
+        if len(result.text.encode("utf-8")) > SUMMARY_INLINE_LIMIT \
+                and getattr(self.artifacts, "available", False):
+            try:
+                artifact = await self.artifacts.put(
+                    result.text.encode("utf-8"),
+                    mime=SUMMARY_ARTIFACT_MIME,
+                    session_id=getattr(ev, "session_id", "") or None,
+                )
+                summary_artifact = artifact.ref
+            except Exception:  # noqa: BLE001 - the full summary stays inline
+                summary_artifact = None
         payload = {
             "request_id": ev.id,
             "from_index": start,
@@ -1026,10 +1156,10 @@ class ContextCompactor:
             "fallback": bool(fallback or result.fallback),
             "usage": self._canonical_usage(usage or result.usage),
             "chunks": int(result.chunks or chunks),
-            "prompt_version": str(
-                snapshot.get("prompt_version") or PROMPT_VERSION
-            ),
+            "prompt_version": prompt_version,
             "checkpoint_version": checkpoint_version,
+            "summary_artifact": summary_artifact,
+            "summary_truncated": False,
         }
         if original_info is not None:
             payload["error_info"] = original_info
@@ -1117,6 +1247,7 @@ def _merge_usage(total: dict, usage) -> dict:
 
 __all__ = [
     "ContextCompactor",
+    "DEFAULT_COMPACTION_HANDLER_TIMEOUT",
     "DeterministicSummarizer",
     "LLMSummarizer",
     "SummaryFailure",

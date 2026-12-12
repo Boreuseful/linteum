@@ -25,8 +25,6 @@ from ..bus.artifact import NullArtifactStore, hydrate_events
 from ..bus.errors import BusError, ErrorCode
 from ..bus.event import INLINE_LIMIT, Event, uuid7
 from .context import (
-    CHECKPOINT_VERSION,
-    LEGACY_CHECKPOINT_VERSION,
     CommitCheck,
     ContextBuilder,
     ContextPolicy,
@@ -35,13 +33,11 @@ from .context import (
     content_hash,
     decide,
     estimate_content_tokens,
-    pair_table,
-    range_balanced,
     select_range,
-    tail_starts_with_tool,
     validate_compaction_commit,
 )
 from .errors import ErrorSource, error_info
+from .recovery import assert_supported_compaction_history
 from .reduction import has_reducible_text
 from .state import AgentState, Budget, phases
 from .state.checkpoint import Checkpointer
@@ -144,6 +140,9 @@ class Agent:
         self._compaction_failed_this_cycle = False
         self._manual_cycle = False
         self._manual_decision = None
+        #: Request id of the reduction accepted by the manual command, used to
+        #: correlate a later ``failed{stage:"select"}`` terminal (P2 §8.1).
+        self._manual_reduction_request_id: Optional[str] = None
         self._overflow_origin: Optional[dict] = None
         self._overflow_recovery_used = False
         #: Live subscriptions; ``close()`` removes them (needed for session
@@ -344,6 +343,7 @@ class Agent:
         """
         self._manual_cycle = False
         self._manual_decision = None
+        self._manual_reduction_request_id = None
         self._reset_cycle_marks()
         self.state.pending_compaction = None
         self.state.pending_reduction = None
@@ -403,9 +403,16 @@ class Agent:
                         None, plan, candidate, "manual",
                         inbox_flushed=False,
                     ):
+                        request_id = (
+                            (self.state.pending_reduction or {}).get(
+                                "request_id", ""
+                            )
+                        )
+                        self._manual_reduction_request_id = request_id or None
                         return {
                             "requested": True,
                             "stage": "reduction",
+                            "request_id": request_id,
                             "context_tokens": plan_tokens,
                         }
 
@@ -453,6 +460,9 @@ class Agent:
             return {
                 "requested": True,
                 "stage": "compaction",
+                "request_id": (
+                    (self.state.pending_compaction or {}).get("request_id", "")
+                ),
                 "from_index": selection.from_index,
                 "to_index": selection.to_index,
                 "context_tokens": plan_tokens,
@@ -933,8 +943,15 @@ class Agent:
                     "interrupted": True,
                 })
             self.state.cancelled |= self.state.pending   # drop the late real results
-        elif self.state.phase == phases.THINKING:
-            # LLM in flight: remember to tag its (partial) completion when it arrives
+        elif (
+            self.state.phase == phases.THINKING
+            and self.state.pending_compaction is None
+            and self.state.pending_reduction is None
+        ):
+            # LLM in flight: remember to tag its (partial) completion when it
+            # arrives.  A context-prepare transaction is not an ``llm.request``
+            # and has no Agent-owned completion; setting this flag there would
+            # leave the session permanently "busy" for the next /compact.
             self.state.interrupt_pending = True
 
         # Background tasks are not killed by a user interrupt by default: they
@@ -1012,6 +1029,9 @@ class Agent:
                 cause_id=pending.get("request_id"),
             ))
 
+        # A cancelled context-prepare transaction has no Agent-owned completion
+        # that could clear the flag; do not strand the session as busy.
+        self.state.interrupt_pending = False
         self.state.pending.clear()
         self.state.pending_subagents.clear()
         self.state.pending_background.clear()
@@ -1027,7 +1047,13 @@ class Agent:
         if not self._mine(ev):
             return
         payload = ev.payload if isinstance(ev.payload, dict) else {}
-        request_id = payload.get("request_id") or ev.cause_id or ev.id
+        request_id = payload.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            # No request correlation: a pre-v1 terminal is not a fact this
+            # reducer can accept.  Report it; never write a record or terminal.
+            self._divergence(ev, "applied terminal has no request_id")
+            self.state.observe(ev)
+            return
         if self._replaying:
             self._replay_compaction_applied(ev, payload, request_id)
             return
@@ -1048,8 +1074,7 @@ class Agent:
             self._divergence(ev, "terminal belongs to another transaction")
             return
 
-        legacy = self._is_legacy_applied(payload)
-        check = self._commit_check(payload, pending, request_id, legacy=legacy)
+        check = self._commit_check(payload, pending, request_id)
         if check.duplicate:
             self.state.pending_compaction = None
             self.state.note_compaction_terminal(request_id, "applied")
@@ -1087,7 +1112,7 @@ class Agent:
 
         self.state.observe(ev)
         self.state.compactions.append(
-            self._compaction_record(payload, request_id=request_id, legacy=legacy)
+            self._compaction_record(payload, request_id=request_id)
         )
         self.state.pending_compaction = None
         self.state.note_compaction_terminal(request_id, "applied")
@@ -1108,8 +1133,7 @@ class Agent:
         if terminal == "failed":
             self._divergence(ev, "applied after a failed terminal")
             return
-        legacy = self._is_legacy_applied(payload)
-        check = self._commit_check(payload, None, request_id, legacy=legacy)
+        check = self._commit_check(payload, None, request_id)
         if check.duplicate:
             self.state.note_compaction_terminal(request_id, "applied")
             return
@@ -1119,7 +1143,7 @@ class Agent:
             self.state.note_compaction_terminal(request_id, "failed")
             return
         self.state.compactions.append(
-            self._compaction_record(payload, request_id=request_id, legacy=legacy)
+            self._compaction_record(payload, request_id=request_id)
         )
         self.state.note_compaction_terminal(request_id, "applied")
         if str(payload.get("reason") or "") == "manual":
@@ -1135,19 +1159,20 @@ class Agent:
             return
         self.state.observe(ev)
         payload = ev.payload if isinstance(ev.payload, dict) else {}
-        request_id = payload.get("request_id") or ev.cause_id
-        terminal = (
-            self.state.compaction_terminals.get(request_id)
-            if request_id else None
-        )
+        request_id = payload.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            # A pre-v1 failure has no request correlation and therefore cannot
+            # clear a lock or write a terminal.
+            self._divergence(ev, "failed terminal has no request_id")
+            return
+        terminal = self.state.compaction_terminals.get(request_id)
         if terminal == "applied":
             self._divergence(ev, "failed after an accepted applied")
             return
         if terminal == "failed":
             return  # idempotent duplicate / own validate terminal
         pending = self.state.pending_compaction
-        if request_id:
-            self.state.note_compaction_terminal(request_id, "failed")
+        self.state.note_compaction_terminal(request_id, "failed")
         if pending is None or request_id != pending.get("request_id"):
             if pending is not None:
                 self._divergence(ev, "failed terminal belongs to another transaction")
@@ -1182,10 +1207,18 @@ class Agent:
         """Reason-specific continuation after a committed checkpoint."""
         reason = str(pending.get("reason") or "pressure")
         if reason == "manual":
+            had_inbox = bool(self.state.step_inbox)
             self._manual_cycle = False
             self._manual_decision = None
+            self._manual_reduction_request_id = None
             self._reset_cycle_marks()
             self._flush_inbox()
+            if had_inbox:
+                # Input that arrived during the transaction must get a reply
+                # (P2 §8.2); the request below carries the flushed message.
+                self._tick()
+                await self._intent("llm.request", ev)
+                return
             if phases.can_transition(self.state.phase, phases.IDLE):
                 self.state.set_phase(phases.IDLE)
             self._tick()
@@ -1249,23 +1282,19 @@ class Agent:
             code=code,
             message=message,
             inbox_flushed=True,
+            continue_inbox=had_inbox,
         )
 
     def _commit_check(
-        self, payload: dict, pending: Optional[dict], request_id: str, *,
-        legacy: bool,
+        self, payload: dict, pending: Optional[dict], request_id: str,
     ) -> CommitCheck:
-        if legacy:
-            return self._validate_legacy_commit(payload, pending, request_id)
         try:
             return validate_compaction_commit(
                 self.state, payload,
                 builder=self.ctx_builder,
                 tools=self.tools_schema,
                 pending=pending,
-                checkpoint_version=(
-                    payload.get("checkpoint_version") or CHECKPOINT_VERSION
-                ),
+                checkpoint_version=payload.get("checkpoint_version"),
             )
         except asyncio.CancelledError:
             raise
@@ -1276,79 +1305,6 @@ class Agent:
             )
 
     @staticmethod
-    def _is_legacy_applied(payload: dict) -> bool:
-        """Old WAL applieds lack all three v2 anchors (spec §4.6)."""
-        return (
-            payload.get("request_id") is None
-            and payload.get("range_digest") is None
-            and payload.get("stability") is None
-        )
-
-    def _validate_legacy_commit(
-        self, payload: dict, pending: Optional[dict], request_id: str,
-    ) -> CommitCheck:
-        try:
-            start = int(payload.get("from_index", -1))
-            end = int(payload.get("to_index", -1))
-        except (TypeError, ValueError):
-            return CommitCheck(
-                False, "E_CONTEXT_COMPACTION_INVALID", "legacy range is invalid",
-            )
-        if not 0 <= start < end <= len(self.state.messages):
-            return CommitCheck(
-                False, "E_CONTEXT_COMPACTION_INVALID", "legacy range is invalid",
-            )
-        for record in self.state.compactions:
-            if not isinstance(record, dict):
-                continue
-            if request_id and record.get("request_id") == request_id:
-                return CommitCheck(True, duplicate=True)
-            try:
-                if int(record.get("from_index", -1)) == start \
-                        and int(record.get("to_index", -1)) == end:
-                    return CommitCheck(True, duplicate=True)
-            except (TypeError, ValueError):
-                continue
-        last_to = 0
-        for record in self.state.compactions:
-            if not isinstance(record, dict):
-                continue
-            try:
-                last_to = int(record.get("to_index", last_to))
-            except (TypeError, ValueError):
-                continue
-        if start != last_to:
-            return CommitCheck(
-                False, "E_CONTEXT_COMPACTION_INVALID",
-                f"legacy range starts at {start}, expected {last_to}",
-            )
-        if pending is not None:
-            if start != pending.get("from_index") or end != pending.get("to_index"):
-                return CommitCheck(
-                    False, "E_CONTEXT_COMPACTION_INVALID",
-                    "legacy terminal does not match the frozen range",
-                )
-            if payload.get("source_digest") != pending.get("source_digest"):
-                return CommitCheck(
-                    False, "E_CONTEXT_COMPACTION_INVALID",
-                    "legacy source_digest does not match the lock",
-                )
-        pairs = pair_table(self.state.messages)
-        if pairs is None or not range_balanced(
-            self.state.messages, start, end, pairs,
-        ):
-            return CommitCheck(
-                False, "E_CONTEXT_COMPACTION_INVALID",
-                "legacy range splits a tool call pair",
-            )
-        if tail_starts_with_tool(self.state.messages, end):
-            return CommitCheck(
-                False, "E_CONTEXT_COMPACTION_INVALID",
-                "legacy range tail starts with a tool result",
-            )
-        return CommitCheck(True)
-
-    @staticmethod
     def _safe_int(value, default: int = 0) -> int:
         try:
             return int(value)
@@ -1357,24 +1313,10 @@ class Agent:
 
     @classmethod
     def _compaction_record(
-        cls, payload: dict, *, request_id: str, legacy: bool = False,
+        cls, payload: dict, *, request_id: str,
     ) -> dict:
         start = cls._safe_int(payload.get("from_index"), 0)
         end = cls._safe_int(payload.get("to_index"), 0)
-        if legacy:
-            return {
-                "request_id": request_id,
-                "from_index": start,
-                "to_index": end,
-                "summary": payload.get("summary", ""),
-                "summary_ref": payload.get("summary_ref"),
-                "source_digest": payload.get("source_digest", ""),
-                "tokens": cls._safe_int(payload.get("tokens"), 0),
-                "freed_tokens": 0,
-                "fallback": bool(payload.get("fallback", False)),
-                "checkpoint_version": LEGACY_CHECKPOINT_VERSION,
-                "schema": 1,
-            }
         usage = payload.get("usage")
         canonical_usage = {}
         if isinstance(usage, dict):
@@ -1404,11 +1346,52 @@ class Agent:
             "usage": canonical_usage,
             "chunks": cls._safe_int(payload.get("chunks"), 1) or 1,
             "prompt_version": payload.get("prompt_version", ""),
-            "checkpoint_version": (
-                payload.get("checkpoint_version") or CHECKPOINT_VERSION
-            ),
+            "checkpoint_version": payload.get("checkpoint_version"),
             "schema": 2,
         }
+
+    async def _publish_manual_no_range(
+        self, request_id: str, *, code: str, message: str,
+    ) -> None:
+        """Close an accepted manual reduction with a visible no-range terminal.
+
+        The command already returned ``requested:true, stage:"reduction"``, so a
+        silent warning would leave every client's banner waiting forever.
+        """
+        info = error_info(
+            code,
+            source=ErrorSource.CONTEXT.value,
+            location=(
+                "linteum_agent.runtime.agent.Agent._compaction_prepare_failed"
+            ),
+            message=message or "no safe range remains after reduction",
+            retryable=False,
+            enters_history=False,
+        ).to_dict()
+        self.state.note_compaction_terminal(request_id, "failed")
+        try:
+            await self._publish(Event.create(
+                "context.compaction.failed",
+                {
+                    "request_id": request_id,
+                    "from_index": -1,
+                    "to_index": -1,
+                    "source_digest": "",
+                    "range_digest": "",
+                    "reason": "manual",
+                    "stability": "range",
+                    "stage": "select",
+                    "code": code,
+                    "error_info": info,
+                    "retryable": False,
+                    "view_changed": False,
+                },
+                session_id=self.session_id,
+                trace_id=self.state.trace_id,
+                cause_id=request_id,
+            ))
+        except BusError:
+            pass  # the manual cycle is already over; warning remains in the log
 
     async def _publish_compaction_failed(
         self, pending: dict, *, stage: str, code: str, info: dict,
@@ -2195,6 +2178,9 @@ class Agent:
                 inbox_flushed=inbox_flushed,
             )
             return False
+        # A compaction start fact now owns the terminal; the reduction id is no
+        # longer the correlation anchor for a no-range failure.
+        self._manual_reduction_request_id = None
         return True
 
     # -- tool-output reduction transaction (spec §8.3) ---------------------
@@ -2558,15 +2544,34 @@ class Agent:
 
     async def _compaction_prepare_failed(
         self, parent: Event, plan, decision, *, code: str = "", message: str = "",
-        inbox_flushed: bool = True,
+        inbox_flushed: bool = True, continue_inbox: bool = False,
     ) -> None:
         """No safe range (or no transaction): apply §7.5 failure semantics."""
         plan_tokens = plan.estimated_tokens()
         if decision.reason == "manual":
+            request_id = self._manual_reduction_request_id
+            had_inbox = bool(self.state.step_inbox) or continue_inbox
             self._manual_cycle = False
             self._manual_decision = None
+            self._manual_reduction_request_id = None
             self._reset_cycle_marks()
             self._flush_inbox()
+            if had_inbox:
+                self._tick()
+            if request_id is not None:
+                # The command already answered ``requested:true`` with the
+                # reduction id; its outcome must be a terminal, not silence.
+                await self._publish_manual_no_range(
+                    request_id, code=code or "E_CONTEXT_COMPACTION_NO_RANGE",
+                    message=message,
+                )
+                self._compaction_failed_this_cycle = True
+            if had_inbox and parent is not None:
+                # A failed manual transaction must not immediately start a
+                # second automatic compaction in the same cycle.
+                self._compaction_failed_this_cycle = True
+                await self._intent("llm.request", parent)
+                return
             if phases.can_transition(self.state.phase, phases.IDLE):
                 self.state.set_phase(phases.IDLE)
             self._tick()
@@ -2743,6 +2748,7 @@ class Agent:
         if artifacts is None:
             artifacts = NullArtifactStore()
         events = await hydrate_events(events, artifacts)
+        assert_supported_compaction_history(events, session_id=session_id)
         if checkpoint is not None:
             state = AgentState.from_dict(checkpoint.state)
             state.last_event_seq = max(state.last_event_seq, checkpoint.seq)
@@ -2779,9 +2785,9 @@ class Agent:
 
         Commit validation needs the *same* builder/tool surface the live session
         used (P9 / K10): pass ``ctx_builder`` / ``schemas`` / ``tools_schema``
-        when replaying a compacting session.  With none supplied the default
-        pass-through builder is used, which is enough for legacy WALs whose
-        records carry no stability digests.
+        when replaying a compacting session.  Only v2 WAL facts are replayable;
+        a legacy compaction event is rejected by the session support check, not
+        reduced here.
         """
         replay = cls(
             None,
@@ -2874,9 +2880,9 @@ class Agent:
         elif etype == "context.compaction.requested":
             # The snapshot itself never flushes; the caller records whether its
             # plan already included ``step_inbox`` (pressure flushes in
-            # ``_intent``, overflow recovery deliberately does not).  Legacy
-            # entries had flushed before publishing, hence the default.
-            if ev.payload.get("inbox_flushed", True):
+            # ``_intent``, overflow recovery deliberately does not).  A v2
+            # snapshot always carries an explicit bool; missing means no flush.
+            if ev.payload.get("inbox_flushed") is True:
                 self._flush_inbox()
             self.state.observe(ev)
         elif etype == "context.compaction.applied":
@@ -2942,6 +2948,15 @@ class Agent:
         interrupted) are paired and voided as usual.
         """
         if self.state.phase == phases.PAUSED:
+            return
+        if self.state.phase == phases.IDLE:
+            # No provider stream survives a restart, so a flag left by an
+            # interrupted LLM request can never be cleared by a late
+            # completion.  Keeping it would reject every later /compact as
+            # "busy" (the same leak as cancelling a compaction).
+            if self.state.interrupt_pending:
+                self.state.interrupt_pending = False
+                self._tick()
             return
         if self.state.phase not in (
             phases.THINKING,

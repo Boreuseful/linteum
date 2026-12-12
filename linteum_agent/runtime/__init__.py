@@ -31,6 +31,22 @@ Layers, bottom-up:
 Importing this package has no side effects so hosts can load submodules lazily.
 """
 
+from .compaction import (
+    ContextCompactor,
+    DeterministicSummarizer,
+    LLMSummarizer,
+    SummaryInput,
+    SummaryResult,
+    SummaryValidation,
+)
+from .context import (
+    CompactionDecision,
+    ContextPolicy,
+    build_compaction_snapshot,
+    decide,
+    select_range,
+    validate_compaction_commit,
+)
 from .reduction import ContextReducer
 
 __all__ = [
@@ -49,5 +65,17 @@ __all__ = [
     "llm",
     "errors",
     "observability",
+    "CompactionDecision",
+    "ContextCompactor",
+    "ContextPolicy",
     "ContextReducer",
+    "DeterministicSummarizer",
+    "LLMSummarizer",
+    "SummaryInput",
+    "SummaryResult",
+    "SummaryValidation",
+    "build_compaction_snapshot",
+    "decide",
+    "select_range",
+    "validate_compaction_commit",
 ]

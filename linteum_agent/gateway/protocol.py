@@ -53,6 +53,8 @@ FEATURES: tuple = (
     "context",
     # Explicit context compaction on an idle session (compaction spec §14.2).
     "context.compact",
+    # v2: reduction frames, summary artifacts/history, context policy block.
+    "context.compact.v2",
     "modes",
     "plugins",
     # v0.3: the gateway understands plugin.enable/disable.  Whether it accepts
@@ -94,6 +96,7 @@ KNOWN_COMMANDS: frozenset = frozenset(
         "artifact.read",
         "session.context",
         "session.compact",
+        "session.compactions",
         "session.tasks",
         "session.task.stop",
         "mode.list",
@@ -412,6 +415,29 @@ def validate_command(cmd: "Command") -> None:
             raise _bad(
                 "session.compact.reason must be a string of at most 200 characters"
             )
+        return
+
+    if cmd.name == "session.compactions":
+        if command_session_id(cmd) is None:
+            raise _bad("session.compactions requires session_id")
+        extra = set(args) - {
+            "session_id", "limit", "offset",
+            "include_summary", "include_inflight", "request_id",
+        }
+        if extra:
+            raise _bad(
+                "session.compactions received unexpected arguments",
+                unexpected=sorted(extra),
+            )
+        _integer(args, "limit", minimum=1, maximum=100)
+        _integer(args, "offset", minimum=0)
+        for key in ("include_summary", "include_inflight"):
+            value = args.get(key)
+            if value is not None and not isinstance(value, bool):
+                raise _bad(f"session.compactions.{key} must be a boolean")
+        request_id = _string(args, "request_id")
+        if request_id is not None and len(request_id) > 128:
+            raise _bad("session.compactions.request_id is too long")
         return
 
     if cmd.name == "session.tasks":

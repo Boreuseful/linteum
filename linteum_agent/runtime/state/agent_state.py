@@ -25,6 +25,8 @@ from typing import Optional
 from ...bus.event import INLINE_LIMIT, Event
 from ..context import (
     CHECKPOINT_VERSION,
+    COMPACTION_REASONS,
+    COMPACTION_STABILITIES,
     checkpoint_estimate,
     checkpoint_text,
     content_hash,
@@ -32,9 +34,157 @@ from ..context import (
 )
 from . import phases
 
-#: Checkpoint schema version.  New snapshots carry it; older snapshots without
-#: the key are still loadable (compaction records default to ``schema=1``).
-STATE_SCHEMA_VERSION = 2
+#: Checkpoint envelope version.  v2 writes 3 and accepts older envelopes (a
+#: final-v1 snapshot is still loadable); a schema-1 compaction record inside
+#: any envelope is rejected by :func:`validate_compaction_records_for_restore`.
+STATE_SCHEMA_VERSION = 3
+
+#: Compaction-record schema is a separate compatibility gate from the envelope.
+COMPACTION_RECORD_SCHEMA = 2
+
+
+class LegacyCompactionStateError(ValueError):
+    """The checkpoint carries pre-v1 / early-v1 compaction records."""
+
+    def __init__(self, session_id: str, record_index: int, schema):
+        self.session_id = session_id
+        self.record_index = record_index
+        self.schema = schema
+        super().__init__(
+            "session contains pre-v1 context-compaction state "
+            f"(record[{record_index}] schema={schema!r}); "
+            "start a new session or delete this session"
+        )
+
+
+class InvalidCompactionStateError(ValueError):
+    """The checkpoint carries a damaged / unsupported compaction record."""
+
+    def __init__(self, session_id: str, record_index: int, detail: str):
+        self.session_id = session_id
+        self.record_index = record_index
+        self.detail = detail
+        super().__init__(
+            "session contains invalid context-compaction state "
+            f"(record[{record_index}]): {detail}"
+        )
+
+
+class UnsupportedStateVersionError(ValueError):
+    """The checkpoint envelope version is newer than this code."""
+
+    def __init__(self, version):
+        self.version = version
+        super().__init__(
+            f"unsupported checkpoint schema_version: {version!r}"
+        )
+
+
+def validate_compaction_records_for_restore(
+    records: list, messages: list, *, session_id: str,
+) -> None:
+    """Structural/contract restore check for ``AgentState.compactions``.
+
+    Token prices and the checkpoint text are deliberately **not** recomputed:
+    a final-v1 schema=2 snapshot must stay loadable even if the estimator or
+    the frame template changes later.  ``invariant_violations()`` keeps the
+    full arithmetic check for tests and health probes.
+    """
+    last_to = 0
+    seen: set[str] = set()
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise InvalidCompactionStateError(
+                session_id, index, "record is not a mapping",
+            )
+        schema = record.get("schema")
+        if schema is None or schema == 1:
+            raise LegacyCompactionStateError(session_id, index, schema)
+        if schema != COMPACTION_RECORD_SCHEMA:
+            raise InvalidCompactionStateError(
+                session_id, index, f"unsupported schema {schema!r}",
+            )
+        request_id = record.get("request_id")
+        if not isinstance(request_id, str) or not request_id:
+            raise InvalidCompactionStateError(
+                session_id, index, "request_id is invalid",
+            )
+        if request_id in seen:
+            raise InvalidCompactionStateError(
+                session_id, index, "duplicate request_id",
+            )
+        seen.add(request_id)
+        try:
+            start = int(record["from_index"])
+            end = int(record["to_index"])
+        except (KeyError, TypeError, ValueError):
+            raise InvalidCompactionStateError(
+                session_id, index, "range is invalid",
+            ) from None
+        if not 0 <= start < end <= len(messages) or start != last_to:
+            raise InvalidCompactionStateError(
+                session_id, index,
+                f"range [{start},{end}) is not contiguous",
+            )
+        last_to = end
+        if not isinstance(record.get("summary"), str) \
+                or not record["summary"].strip():
+            raise InvalidCompactionStateError(
+                session_id, index, "summary must be non-empty text",
+            )
+        if record.get("checkpoint_version") != CHECKPOINT_VERSION:
+            raise InvalidCompactionStateError(
+                session_id, index, "checkpoint_version is unsupported",
+            )
+        if not isinstance(record.get("prompt_version"), str) \
+                or not record["prompt_version"]:
+            raise InvalidCompactionStateError(
+                session_id, index, "prompt_version is invalid",
+            )
+        if record.get("reason") not in COMPACTION_REASONS:
+            raise InvalidCompactionStateError(
+                session_id, index, "reason is invalid",
+            )
+        if record.get("stability") not in COMPACTION_STABILITIES:
+            raise InvalidCompactionStateError(
+                session_id, index, "stability is invalid",
+            )
+        for name in ("source_digest", "range_digest"):
+            if not isinstance(record.get(name), str) or not record[name]:
+                raise InvalidCompactionStateError(
+                    session_id, index, f"{name} is invalid",
+                )
+        for name in ("tokens", "range_tokens", "checkpoint_tokens", "freed_tokens"):
+            if not isinstance(record.get(name), int) \
+                    or isinstance(record.get(name), bool):
+                raise InvalidCompactionStateError(
+                    session_id, index, f"{name} is invalid",
+                )
+        if not isinstance(record.get("summarizer"), str) \
+                or not record["summarizer"]:
+            raise InvalidCompactionStateError(
+                session_id, index, "summarizer is invalid",
+            )
+        if not isinstance(record.get("fallback"), bool):
+            raise InvalidCompactionStateError(
+                session_id, index, "fallback must be bool",
+            )
+        chunks = record.get("chunks")
+        if not isinstance(chunks, int) or isinstance(chunks, bool) or chunks < 1:
+            raise InvalidCompactionStateError(
+                session_id, index, "chunks is invalid",
+            )
+        usage = record.get("usage")
+        if not isinstance(usage, dict) or any(
+            key not in ("input_tokens", "output_tokens", "cache_read_tokens")
+            or isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            for key, value in usage.items()
+        ):
+            raise InvalidCompactionStateError(
+                session_id, index, "usage is invalid",
+            )
+
 
 #: Fixed reducer-side retention for terminal background tasks.  This is a
 #: **constant**, not host configuration, so replay is identical regardless of
@@ -74,9 +224,9 @@ def _compaction_v2_problems(
         problems.append(f"{prefix} summary must be non-empty text")
         summary = ""
     version = record.get("checkpoint_version")
-    if not isinstance(version, str) or not version:
-        problems.append(f"{prefix} checkpoint_version is invalid")
-        version = CHECKPOINT_VERSION
+    version_ok = version == CHECKPOINT_VERSION
+    if not version_ok:
+        problems.append(f"{prefix} checkpoint_version is unsupported")
     tokens = record.get("tokens")
     expected_tokens = estimate_content_tokens(summary)
     if not isinstance(tokens, int) or isinstance(tokens, bool) \
@@ -89,13 +239,14 @@ def _compaction_v2_problems(
     except (KeyError, TypeError, ValueError):
         problems.append(f"{prefix} token prices are invalid")
     else:
-        expected_checkpoint = estimate_content_tokens(
-            checkpoint_text(version, start, end, summary)
-        )
-        if checkpoint_tokens != expected_checkpoint:
-            problems.append(
-                f"{prefix} checkpoint_tokens do not match the checkpoint"
+        if version_ok:
+            expected_checkpoint = estimate_content_tokens(
+                checkpoint_text(version, start, end, summary)
             )
+            if checkpoint_tokens != expected_checkpoint:
+                problems.append(
+                    f"{prefix} checkpoint_tokens do not match the checkpoint"
+                )
         if checkpoint_tokens >= range_tokens:
             problems.append(f"{prefix} checkpoint is not smaller than the range")
         if freed_tokens != range_tokens - checkpoint_tokens:
@@ -244,7 +395,8 @@ class AgentState:
     last_ts: float = 0.0
     # ── last applied bus event seq: the WAL replay anchor (checkpoint.seq) ──
     last_event_seq: int = 0
-    # ── derived-context compaction records (full text stays in WAL/artifacts) ──
+    # ── derived-context compaction records (summary text is inline; artifacts
+    #    are only transport for oversized WAL payloads) ──
     compactions: list = field(default_factory=list)
     pending_compaction: Optional[dict] = None
     #: ``request_id -> "applied" | "failed"`` terminal projection (spec §4.1).
@@ -372,21 +524,21 @@ class AgentState:
                     f"COMPACTION: record[{index}] range [{start},{end}) is invalid"
                 )
             last_to = end
-            try:
-                schema = int(record.get("schema", 1) or 1)
-            except (TypeError, ValueError):
-                schema = 1
-            if schema >= 2:
-                problems.extend(
-                    _compaction_v2_problems(record, index, start, end)
+            if record.get("schema") != COMPACTION_RECORD_SCHEMA:
+                problems.append(
+                    f"COMPACTION: record[{index}] schema is not v2"
                 )
-                request_id = record.get("request_id")
-                if isinstance(request_id, str) and request_id:
-                    if request_id in compaction_requests:
-                        problems.append(
-                            f"COMPACTION: duplicate request_id {request_id!r}"
-                        )
-                    compaction_requests.add(request_id)
+                continue
+            problems.extend(
+                _compaction_v2_problems(record, index, start, end)
+            )
+            request_id = record.get("request_id")
+            if isinstance(request_id, str) and request_id:
+                if request_id in compaction_requests:
+                    problems.append(
+                        f"COMPACTION: duplicate request_id {request_id!r}"
+                    )
+                compaction_requests.add(request_id)
         if self.pending_compaction is not None:
             if self.phase != phases.THINKING:
                 problems.append(
@@ -673,13 +825,21 @@ class AgentState:
 
     @classmethod
     def from_dict(cls, data: dict) -> "AgentState":
-        # Old checkpoints predate the record schema; the legacy branch is read
-        # only and never written (spec §4.6).
-        compactions = []
-        for record in data.get("compactions", []):
-            item = dict(record)
-            item.setdefault("schema", 1)
-            compactions.append(item)
+        envelope = data.get("schema_version")
+        if envelope is not None:
+            try:
+                envelope_version = int(envelope)
+            except (TypeError, ValueError):
+                raise UnsupportedStateVersionError(envelope) from None
+            if envelope_version > STATE_SCHEMA_VERSION:
+                raise UnsupportedStateVersionError(envelope)
+        messages = list(data.get("messages", []))
+        raw_compactions = data.get("compactions", []) or []
+        validate_compaction_records_for_restore(
+            list(raw_compactions), messages,
+            session_id=str(data["session_id"]),
+        )
+        compactions = [dict(record) for record in raw_compactions]
         terminals = data.get("compaction_terminals")
         if not isinstance(terminals, dict):
             terminals = {}
@@ -687,7 +847,7 @@ class AgentState:
             session_id=data["session_id"],
             trace_id=data["trace_id"],
             phase=data.get("phase", phases.IDLE),
-            messages=list(data.get("messages", [])),
+            messages=messages,
             pending=set(data.get("pending", [])),
             pending_subagents=set(data.get("pending_subagents", [])),
             subagent_usage_accounted=set(data.get("subagent_usage_accounted", [])),

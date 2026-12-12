@@ -451,15 +451,34 @@ class AgentHost:
         """The effective configuration as of this call (used by the gateway)."""
         return self._current_config()
 
+    def context_policy(self):
+        """The effective assembly-level context policy, or ``None``.
+
+        Used by read-only endpoints (``session.context``) for closed sessions;
+        an invalid policy is already visible at session assembly, so a read
+        reports ``enabled=false`` instead of raising.
+        """
+        try:
+            return self._context_settings(self._current_config())[1]
+        except ConfigError:
+            return None
+
     def _build_summarizer(self, cfg: AppConfig):
         """Resolve the primary summariser without importing provider code here.
 
-        ``summary_profile`` is deliberately interpreted by the injected factory
-        (spec §14.1): the runtime never guesses a provider-backed window.
+        Priority: explicit factory > explicit summariser > the default
+        ``summary_profile`` assembly.  An empty profile still yields ``None``
+        so :class:`ContextCompactor` keeps the deterministic summariser.
         """
         if self._summarizer_factory is not None:
             return self._summarizer_factory(cfg)
-        return self._summarizer
+        if self._summarizer is not None:
+            return self._summarizer
+        from .summarizer import build_default_summarizer
+
+        return build_default_summarizer(
+            cfg, self.router, window_resolver=self._window_resolver,
+        )
 
     def apply_live_config(self) -> bool:
         """Re-apply config keys that have a live consumer. Never raises.
@@ -2013,6 +2032,14 @@ class AgentHost:
         with contextlib.suppress(Exception):
             self.lease_manager.release(session_id)
 
+    async def acquire_session_lease(self, session_id: str) -> None:
+        """Take the writer lease without activating the session's agent."""
+        await self._acquire_lease(session_id)
+
+    def release_session_lease(self, session_id: str) -> None:
+        """Release a lease taken by :meth:`acquire_session_lease` (idempotent)."""
+        self._release_lease(session_id)
+
     async def _activate(
         self,
         info: SessionInfo,
@@ -2407,12 +2434,23 @@ class AgentHost:
             for child_id in children:
                 self.close_session(child_id)
 
-    async def delete_session(self, session_id: str) -> None:
-        """Close and erase a session and its child catalogue/checkpoint rows."""
-        self.close_session(session_id)
-        for child in await self.service.list_children(session_id):
-            await self.delete_session(child.session_id)
-        await self.service.delete_session(session_id)
+    async def delete_session(
+        self, session_id: str, *, lease_already_held: bool = False,
+    ) -> None:
+        """Close and erase a session and its child catalogue/checkpoint rows.
+
+        Restoring the agent is deliberately not part of deletion: a legacy
+        session must stay deletable even though its checkpoint cannot load.
+        """
+        if not lease_already_held:
+            await self._acquire_lease(session_id)
+        try:
+            self.close_session(session_id)
+            for child in await self.service.list_children(session_id):
+                await self.delete_session(child.session_id)
+            await self.service.delete_session(session_id)
+        finally:
+            self._release_lease(session_id)
 
     async def reconcile_children(self, parent_session_id: str) -> None:
         """Mark orphaned children interrupted without calling a provider (§7.8).
@@ -2972,8 +3010,21 @@ class AgentHost:
         )
 
     async def replay(self, session_id: str, *, after_seq: int = 0) -> list:
-        """Committed events after ``after_seq`` (the gateway's resume cursor)."""
-        return await self.bus.replay(session_id=session_id, after_seq=after_seq)
+        """Hydrated committed events after ``after_seq`` (resume cursor).
+
+        The WAL stores oversized payloads as ``_offloaded`` artifact envelopes;
+        replay hydrates them by default so projectors and support checks see the
+        complete fact instead of mistaking the envelope for a legacy shape.
+        """
+        events = await self.bus.replay(session_id=session_id, after_seq=after_seq)
+        artifacts = self.storage.artifacts
+        if artifacts is None:
+            artifacts = NullArtifactStore()
+        return await hydrate_events(events, artifacts)
+
+    async def assert_session_supported(self, session_id: str) -> None:
+        """Session support gate used by every read-only / replay path."""
+        await self.service.assert_supported_state(session_id)
 
     async def last_seq(self, session_id: str) -> int:
         return await self.storage.wal.last_seq(session_id)
