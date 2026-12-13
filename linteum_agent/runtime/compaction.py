@@ -82,8 +82,8 @@ async def externalise_summary(
             artifact_ref = None
     return preview, artifact_ref, True
 
-#: The fixed section structure requested by ``compaction.summary.v1``.  It is a
-#: quality target (linted as a warning), never a hard validation rule (spec
+#: The fixed section structure requested by the current summary prompt.  It is
+#: a quality target (linted as a warning), never a hard validation rule (spec
 #: §10.3 / design §5.10.2).
 SUMMARY_SECTIONS = (
     "Primary Request and Intent",
@@ -117,8 +117,10 @@ SUMMARY_INSTRUCTIONS = {
         "8. Key Context — decisions and reasons, constraints, preferences, "
         "open questions.\n\n"
         "Fidelity rules:\n"
-        "- Preserve paths, commands, error strings, identifiers, numbers, "
-        "signatures and syntax fragments verbatim.\n"
+        "- Write in concise engineering English, regardless of the "
+        "conversation language.\n"
+        "- Preserve exact file paths, commands, error strings, identifiers, "
+        "numbers, function signatures and syntax fragments verbatim.\n"
         "- Record user feedback and corrections faithfully.\n"
         "- Write 'None' in an empty section; do not omit a section.\n"
         "- If the range already contains an earlier checkpoint, merge it into "
@@ -126,7 +128,6 @@ SUMMARY_INSTRUCTIONS = {
         "- Do not mention the compaction process itself.\n"
         "- Output only the checkpoint text. Do not call tools and do not "
         "output images or attachments.\n"
-        "- Use the language of the conversation.\n"
     ),
 }
 
