@@ -34,9 +34,9 @@ from ..context import (
 )
 from . import phases
 
-#: Checkpoint envelope version.  v2 writes 3 and accepts older envelopes (a
-#: final-v1 snapshot is still loadable); a schema-1 compaction record inside
-#: any envelope is rejected by :func:`validate_compaction_records_for_restore`.
+#: Checkpoint envelope version.  The current code writes 3 and accepts older
+#: envelopes; a schema-1 compaction record inside any envelope is rejected by
+#: :func:`validate_compaction_records_for_restore`.
 STATE_SCHEMA_VERSION = 3
 
 #: Compaction-record schema is a separate compatibility gate from the envelope.
@@ -44,14 +44,14 @@ COMPACTION_RECORD_SCHEMA = 2
 
 
 class LegacyCompactionStateError(ValueError):
-    """The checkpoint carries pre-v1 / early-v1 compaction records."""
+    """The checkpoint carries unsupported compaction records."""
 
     def __init__(self, session_id: str, record_index: int, schema):
         self.session_id = session_id
         self.record_index = record_index
         self.schema = schema
         super().__init__(
-            "session contains pre-v1 context-compaction state "
+            "session contains unsupported context-compaction state "
             f"(record[{record_index}] schema={schema!r}); "
             "start a new session or delete this session"
         )
@@ -86,7 +86,7 @@ def validate_compaction_records_for_restore(
     """Structural/contract restore check for ``AgentState.compactions``.
 
     Token prices and the checkpoint text are deliberately **not** recomputed:
-    a final-v1 schema=2 snapshot must stay loadable even if the estimator or
+    a current schema=2 snapshot must stay loadable even if the estimator or
     the frame template changes later.  ``invariant_violations()`` keeps the
     full arithmetic check for tests and health probes.
     """
@@ -210,10 +210,10 @@ _COMPACTION_USAGE_KEYS = frozenset({
 })
 
 
-def _compaction_v2_problems(
+def _compaction_record_problems(
     record: dict, index: int, start: int, end: int,
 ) -> list:
-    """Validate the full v2 compaction record shape (spec §4.5 / §6.7)."""
+    """Validate the full compaction record shape (spec §4.5 / §6.7)."""
     problems: list = []
     prefix = f"COMPACTION: record[{index}]"
     request_id = record.get("request_id")
@@ -282,7 +282,7 @@ def _compaction_v2_problems(
             or not record.get("prompt_version"):
         problems.append(f"{prefix} prompt_version is invalid")
     if "summary_ref" in record:
-        problems.append(f"{prefix} v2 records must not carry summary_ref")
+        problems.append(f"{prefix} records must not carry summary_ref")
     return problems
 
 
@@ -526,11 +526,11 @@ class AgentState:
             last_to = end
             if record.get("schema") != COMPACTION_RECORD_SCHEMA:
                 problems.append(
-                    f"COMPACTION: record[{index}] schema is not v2"
+                    f"COMPACTION: record[{index}] schema is unsupported"
                 )
                 continue
             problems.extend(
-                _compaction_v2_problems(record, index, start, end)
+                _compaction_record_problems(record, index, start, end)
             )
             request_id = record.get("request_id")
             if isinstance(request_id, str) and request_id:

@@ -26,9 +26,9 @@ from dataclasses import dataclass, field, replace
 from typing import Iterable, Optional
 
 from ..runtime.context import (
-    compaction_applied_is_v2,
-    compaction_failed_is_v2,
-    compaction_request_is_v2,
+    compaction_applied,
+    compaction_failed,
+    compaction_request,
 )
 from ..runtime.state import phases
 
@@ -962,7 +962,7 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
         }))
 
     elif etype == "context.compaction.requested":
-        if compaction_request_is_v2(payload):
+        if compaction_request(payload):
             frames.append(ProjectedFrame("compaction.started", {
                 "request_id": event.id,
                 "from_index": payload.get("from_index"),
@@ -981,7 +981,7 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
         summary = payload.get("summary")
         tokens = payload.get("tokens")
         if (
-            compaction_applied_is_v2(payload)
+            compaction_applied(payload)
             and _non_negative_range(payload)
             and isinstance(summary, str)
             and isinstance(tokens, (int, float))
@@ -1016,7 +1016,7 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
             phase = phases.IDLE if manual else phases.THINKING
 
     elif etype == "context.compaction.failed":
-        if compaction_failed_is_v2(payload):
+        if compaction_failed(payload):
             info = _as_error_info(payload)
             frames.append(ProjectedFrame("compaction.failed", {
                 "request_id": payload.get("request_id"),

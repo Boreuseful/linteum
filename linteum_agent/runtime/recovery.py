@@ -37,7 +37,7 @@ def _request_id(event: Event) -> str:
     """Resolve the transaction id of a start fact.
 
     The event id is the canonical transaction id (spec §3.3); the payload
-    never carries a second copy of it in v2.
+    never carries a second copy of it.
     """
     return str(getattr(event, "id", "") or "")
 
@@ -60,7 +60,7 @@ def _terminal_ids(event: Event) -> set[str]:
 
 
 def _requested_ids(event: Event) -> set[str]:
-    """The transaction id is the event id (v2 has no payload echo)."""
+    """The transaction id is the event id (the payload has no echo)."""
     ids = {str(getattr(event, "id", "") or "")}
     ids.discard("")
     return ids

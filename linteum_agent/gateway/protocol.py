@@ -51,10 +51,10 @@ FEATURES: tuple = (
     "history",
     "subagents",
     "context",
-    # Explicit context compaction on an idle session (compaction spec §14.2).
+    # Explicit context compaction on an idle session (compaction spec §14.2),
+    # including reduction frames, summary artifacts/history and the context
+    # policy block: there is only one compaction implementation.
     "context.compact",
-    # v2: reduction frames, summary artifacts/history, context policy block.
-    "context.compact.v2",
     # Phase 3: undo the latest compaction record (reductions stay applied).
     "context.compact.manage",
     "modes",

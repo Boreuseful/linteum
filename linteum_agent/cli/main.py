@@ -978,7 +978,10 @@ async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> No
                     if len(parts) > 3:
                         renderer.print("usage: /compactions undo [request_id]")
                         continue
-                    if not _feature_enabled(client, "context.compact.manage"):
+                    if (
+                        not _feature_enabled(client, "context.compact")
+                        or not _feature_enabled(client, "context.compact.manage")
+                    ):
                         renderer.print(
                             "[context] server does not support compaction undo"
                         )
@@ -993,7 +996,7 @@ async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> No
                         client, renderer, session_id, request_id,
                     )
                     continue
-                if not _feature_enabled(client, "context.compact.v2"):
+                if not _feature_enabled(client, "context.compact"):
                     renderer.print(
                         "[context] gateway does not expose compaction history"
                     )
@@ -1008,7 +1011,7 @@ async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> No
                     client, renderer, session_id, min(max(1, limit), 100),
                 )
             elif line.startswith("/summary"):
-                if not _feature_enabled(client, "context.compact.v2"):
+                if not _feature_enabled(client, "context.compact"):
                     renderer.print(
                         "[context] gateway does not expose compaction history"
                     )

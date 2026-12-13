@@ -1128,8 +1128,9 @@ class Agent:
         payload = ev.payload if isinstance(ev.payload, dict) else {}
         request_id = payload.get("request_id")
         if not isinstance(request_id, str) or not request_id:
-            # No request correlation: a pre-v1 terminal is not a fact this
-            # reducer can accept.  Report it; never write a record or terminal.
+            # No request correlation: an unsupported terminal is not a fact
+            # this reducer can accept.  Report it; never write a record or
+            # terminal.
             self._divergence(ev, "applied terminal has no request_id")
             self.state.observe(ev)
             return
@@ -1332,8 +1333,8 @@ class Agent:
         payload = ev.payload if isinstance(ev.payload, dict) else {}
         request_id = payload.get("request_id")
         if not isinstance(request_id, str) or not request_id:
-            # A pre-v1 failure has no request correlation and therefore cannot
-            # clear a lock or write a terminal.
+            # An unsupported failure has no request correlation and therefore
+            # cannot clear a lock or write a terminal.
             self._divergence(ev, "failed terminal has no request_id")
             return
         terminal = self.state.compaction_terminals.get(request_id)
@@ -2956,9 +2957,9 @@ class Agent:
 
         Commit validation needs the *same* builder/tool surface the live session
         used (P9 / K10): pass ``ctx_builder`` / ``schemas`` / ``tools_schema``
-        when replaying a compacting session.  Only v2 WAL facts are replayable;
-        a legacy compaction event is rejected by the session support check, not
-        reduced here.
+        when replaying a compacting session.  Only current WAL facts are
+        replayable; an unsupported compaction event is rejected by the session
+        support check, not reduced here.
         """
         replay = cls(
             None,

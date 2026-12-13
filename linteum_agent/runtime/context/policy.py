@@ -30,13 +30,13 @@ from .range import (
 )
 
 
-# ── v2 shape gates (shared by compactor / projector / recovery) ────────────
+# ── payload shape gates (shared by compactor / projector / recovery) ───────
 COMPACTION_REASONS = frozenset({"pressure", "overflow", "manual", "model_switch"})
 COMPACTION_STABILITIES = frozenset({"view", "range"})
 
 
-def compaction_request_is_v2(payload: dict) -> bool:
-    """The snapshot has the v2 anchors; no legacy record can satisfy this."""
+def compaction_request(payload: dict) -> bool:
+    """The snapshot has the required anchors; no unsupported record can satisfy this."""
     if not isinstance(payload, dict):
         return False
     if payload.get("stability") not in COMPACTION_STABILITIES:
@@ -55,8 +55,8 @@ def compaction_request_is_v2(payload: dict) -> bool:
     return 0 <= start < end and isinstance(payload.get("messages"), list)
 
 
-def compaction_applied_is_v2(payload: dict) -> bool:
-    """A v2 applied terminal: request id + range anchors + stability."""
+def compaction_applied(payload: dict) -> bool:
+    """An applied terminal: request id + range anchors + stability."""
     if not isinstance(payload, dict):
         return False
     request_id = payload.get("request_id")
@@ -69,10 +69,9 @@ def compaction_applied_is_v2(payload: dict) -> bool:
     return True
 
 
-def compaction_failed_is_v2(payload: dict) -> bool:
-    """A v2 failed terminal may have an unknown range (hydrate failure), so it
-    only needs request correlation + stage/code.  Old versions had no failed
-    event at all."""
+def compaction_failed(payload: dict) -> bool:
+    """A failed terminal may have an unknown range (hydrate failure), so it
+    only needs request correlation + stage/code."""
     if not isinstance(payload, dict):
         return False
     request_id = payload.get("request_id")
@@ -731,7 +730,7 @@ def _validate_compaction_commit(
         )
 
     # Audit fields: the record contract (spec §6.7 / K12) must hold after the
-    # commit, so reject a candidate that cannot produce a valid v2 record.
+    # commit, so reject a candidate that cannot produce a valid record.
     if not isinstance(payload.get("summarizer"), str) \
             or not payload.get("summarizer"):
         return CommitCheck(
@@ -771,9 +770,9 @@ __all__ = [
     "ContextPolicy",
     "SelectionResult",
     "build_compaction_snapshot",
-    "compaction_applied_is_v2",
-    "compaction_failed_is_v2",
-    "compaction_request_is_v2",
+    "compaction_applied",
+    "compaction_failed",
+    "compaction_request",
     "decide",
     "resolve_output_reserve",
     "resolve_window_tokens",

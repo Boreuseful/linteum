@@ -28,7 +28,7 @@ from .context import (
     PROMPT_VERSION,
     canonical_json,
     checkpoint_text,
-    compaction_request_is_v2,
+    compaction_request,
     estimate_message_tokens,
     estimate_messages_tokens,
     estimate_tools_tokens,
@@ -717,13 +717,13 @@ class ContextCompactor:
             return
 
         snapshot = hydrated.payload if isinstance(hydrated.payload, dict) else {}
-        if not compaction_request_is_v2(snapshot):
-            # A pre-v1 / early-v1 snapshot has no v2 anchors.  It is not a
+        if not compaction_request(snapshot):
+            # A snapshot without the required anchors is not a
             # summarization request in this contract, so it has no effect.
             self._emit({
                 "kind": "context.compaction",
                 "level": "warning",
-                "msg": "legacy context compaction snapshot ignored",
+                "msg": "unsupported context compaction snapshot ignored",
                 "session_id": getattr(hydrated, "session_id", ""),
                 "event_id": getattr(hydrated, "id", ""),
             })
