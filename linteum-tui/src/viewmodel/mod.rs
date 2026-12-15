@@ -270,7 +270,9 @@ pub fn reduce(state: &mut TuiState, input: Input) -> Vec<Effect> {
             total_lines,
             viewport,
         } => {
-            state.transcript.scroll.apply(action, total_lines, viewport);
+            if !compaction::apply_summary_scroll(state, action, total_lines, viewport) {
+                state.transcript.scroll.apply(action, total_lines, viewport);
+            }
             Vec::new()
         }
         Input::WorkspaceDir {

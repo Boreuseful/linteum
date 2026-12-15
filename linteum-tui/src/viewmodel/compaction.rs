@@ -850,6 +850,39 @@ pub fn apply_artifact_chunk(state: &mut TuiState, payload: &Value) -> Option<Vec
     })])
 }
 
+/// Apply a viewport-dependent scroll action to the summary overlay.
+///
+/// The reducer cannot know how Markdown wraps, so the UI layer supplies the
+/// rendered line count and terminal height. Returns false when the current
+/// overlay is not the compaction summary.
+pub fn apply_summary_scroll(
+    state: &mut TuiState,
+    action: UiAction,
+    total_lines: usize,
+    viewport: usize,
+) -> bool {
+    if state.overlay != Some(Overlay::CompactionSummary) {
+        return false;
+    }
+    let Some(summary) = state.compaction.summary.as_mut() else {
+        return true;
+    };
+    let max = total_lines.saturating_sub(viewport);
+    let page = viewport.max(1);
+    let current = (summary.scroll as usize).min(max);
+    let next = match action {
+        UiAction::ScrollUp => current.saturating_sub(1),
+        UiAction::ScrollDown => current.saturating_add(1).min(max),
+        UiAction::ScrollPageUp => current.saturating_sub(page),
+        UiAction::ScrollPageDown => current.saturating_add(page).min(max),
+        UiAction::ScrollTop => 0,
+        UiAction::ScrollBottom => max,
+        _ => return false,
+    };
+    summary.scroll = u16::try_from(next).unwrap_or(u16::MAX);
+    true
+}
+
 /// Handle a scroll action for the compaction overlays. Returns true when the
 /// overlay consumed it.
 pub fn scroll(state: &mut TuiState, action: UiAction) -> bool {

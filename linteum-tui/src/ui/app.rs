@@ -89,10 +89,31 @@ impl App {
                 | UiAction::ScrollPageDown
                 | UiAction::ScrollTop
                 | UiAction::ScrollBottom
-        ) && matches!(
-            self.state.overlay,
-            Some(Overlay::CompactionSummary) | Some(Overlay::Compactions)
-        ) {
+        ) && self.state.overlay == Some(Overlay::CompactionSummary)
+        {
+            let (width, height) =
+                crossterm::terminal::size().unwrap_or((layout::MIN_WIDTH, layout::MIN_HEIGHT));
+            let (total_lines, viewport) =
+                crate::ui::overlays::compaction_summary_scroll_metrics(&self.state, width, height);
+            return crate::viewmodel::reduce(
+                &mut self.state,
+                Input::Scroll {
+                    action,
+                    total_lines,
+                    viewport,
+                },
+            );
+        }
+        if matches!(
+            action,
+            UiAction::ScrollUp
+                | UiAction::ScrollDown
+                | UiAction::ScrollPageUp
+                | UiAction::ScrollPageDown
+                | UiAction::ScrollTop
+                | UiAction::ScrollBottom
+        ) && self.state.overlay == Some(Overlay::Compactions)
+        {
             return crate::viewmodel::reduce(&mut self.state, Input::Action(action));
         }
         if matches!(

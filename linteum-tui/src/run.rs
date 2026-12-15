@@ -487,12 +487,12 @@ fn overlay_effects(state: &mut TuiState, key: crossterm::event::KeyEvent) -> Opt
             _ => Vec::new(),
         }),
         Overlay::CompactionSummary => Some(match key.code {
-            KeyCode::Up => reduce(state, Input::Action(UiAction::ScrollUp)),
-            KeyCode::Down => reduce(state, Input::Action(UiAction::ScrollDown)),
-            KeyCode::PageUp => reduce(state, Input::Action(UiAction::ScrollPageUp)),
-            KeyCode::PageDown => reduce(state, Input::Action(UiAction::ScrollPageDown)),
-            KeyCode::Home => reduce(state, Input::Action(UiAction::ScrollTop)),
-            KeyCode::End => reduce(state, Input::Action(UiAction::ScrollBottom)),
+            KeyCode::Up => compaction_summary_scroll(state, UiAction::ScrollUp),
+            KeyCode::Down => compaction_summary_scroll(state, UiAction::ScrollDown),
+            KeyCode::PageUp => compaction_summary_scroll(state, UiAction::ScrollPageUp),
+            KeyCode::PageDown => compaction_summary_scroll(state, UiAction::ScrollPageDown),
+            KeyCode::Home => compaction_summary_scroll(state, UiAction::ScrollTop),
+            KeyCode::End => compaction_summary_scroll(state, UiAction::ScrollBottom),
             KeyCode::Esc => reduce(state, Input::Action(UiAction::CloseOverlay)),
             _ => Vec::new(),
         }),
@@ -664,6 +664,22 @@ fn overlay_effects(state: &mut TuiState, key: crossterm::event::KeyEvent) -> Opt
 fn subagent_scroll_limit(state: &TuiState) -> usize {
     let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
     crate::ui::overlays::subagent_context_scroll_limit(state, width, height)
+}
+
+/// Scroll the compaction summary using rendered metrics so the offset cannot
+/// move past the final screenful.
+fn compaction_summary_scroll(state: &mut TuiState, action: UiAction) -> Vec<Effect> {
+    let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+    let (total_lines, viewport) =
+        crate::ui::overlays::compaction_summary_scroll_metrics(state, width, height);
+    reduce(
+        state,
+        Input::Scroll {
+            action,
+            total_lines,
+            viewport,
+        },
+    )
 }
 
 /// Terminals disagree on the byte Backspace sends. Most send DEL (`0x7F`),

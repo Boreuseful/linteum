@@ -144,7 +144,37 @@ pub fn render_compaction_summary(area: Rect, buf: &mut Buffer, state: &TuiState,
     let Some(summary) = state.compaction.summary.as_ref() else {
         return;
     };
-    let offset = summary.scroll as usize;
+    let lines = summary_render_lines(state, theme, area.width);
+    // Keep the viewport full: never scroll past the last screenful.
+    let max_scroll = lines.len().saturating_sub(area.height as usize);
+    let offset = (summary.scroll as usize).min(max_scroll);
+    let visible: Vec<Line<'static>> = lines.into_iter().skip(offset).collect();
+    render_lines(area, buf, &visible);
+}
+
+/// Rendered line count and viewport for the summary overlay at `width x height`.
+///
+/// Theme styles do not affect the line count, so the UI layer can measure
+/// before the next draw with the mono theme.
+pub fn compaction_summary_scroll_metrics(
+    state: &TuiState,
+    width: u16,
+    height: u16,
+) -> (usize, usize) {
+    let lines = summary_render_lines(state, &Theme::mono(), width);
+    (lines.len(), usize::from(height))
+}
+
+/// Largest useful scroll offset for the summary overlay at `width x height`.
+pub fn compaction_summary_scroll_limit(state: &TuiState, width: u16, height: u16) -> usize {
+    let (total_lines, viewport) = compaction_summary_scroll_metrics(state, width, height);
+    total_lines.saturating_sub(viewport)
+}
+
+fn summary_render_lines(state: &TuiState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    let Some(summary) = state.compaction.summary.as_ref() else {
+        return Vec::new();
+    };
     let mut lines = vec![Line::from(Span::styled(
         format!("compaction summary · {}", summary.request_id),
         theme.muted,
@@ -166,9 +196,7 @@ pub fn render_compaction_summary(area: Rect, buf: &mut Buffer, state: &TuiState,
         } else {
             // Summary bodies are Markdown; use the same renderer as assistant
             // messages so headings/lists/code keep their layout.
-            lines.extend(crate::render::markdown::render_markdown(
-                text, area.width, theme,
-            ));
+            lines.extend(crate::render::markdown::render_markdown(text, width, theme));
             if summary.truncated && summary.artifact.is_none() {
                 lines.push(Line::from(Span::styled(
                     "summary preview truncated; the full text is unavailable",
@@ -182,6 +210,5 @@ pub fn render_compaction_summary(area: Rect, buf: &mut Buffer, state: &TuiState,
             theme.muted,
         )));
     }
-    let visible: Vec<Line<'static>> = lines.into_iter().skip(offset).collect();
-    render_lines(area, buf, &visible);
+    lines
 }
