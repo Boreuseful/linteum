@@ -1,9 +1,17 @@
 import { Send, Square } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useStrings } from "../../hooks/useStrings";
 import { store, useAppState } from "../../hooks/useStore";
+import { canRequestCompaction } from "../../state/session";
 import { controller } from "../../transport/controller";
-import { SlashMenu, slashCommands, type SlashCommand } from "./SlashMenu";
+import {
+  exactSlashCommand,
+  isCompactInputWithArgs,
+  SlashMenu,
+  slashCommands,
+  type SlashCommand,
+  type SlashCommandContext,
+} from "./SlashMenu";
 
 export function Composer() {
   const strings = useStrings();
@@ -12,16 +20,23 @@ export function Composer() {
   const active = state.active;
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+  const gate = canRequestCompaction(state);
+  const slashContext: SlashCommandContext = {
+    showCompact: active !== null,
+    compact: gate,
+    strings,
+  };
+  const commands = slashCommands(strings, slashContext);
 
-  const filtered = useMemo(() => {
+  const filtered = (() => {
     if (!text.startsWith("/") || text.includes("\n")) return [];
     const query = text.slice(1).toLowerCase();
-    return slashCommands(strings).filter(
+    return commands.filter(
       (command) =>
         command.command.slice(1).startsWith(query) ||
         command.label.toLowerCase().includes(query),
     );
-  }, [text, strings]);
+  })();
 
   const slashOpen = filtered.length > 0;
 
@@ -37,6 +52,17 @@ export function Composer() {
   }, [text]);
 
   const selectCommand = (command: SlashCommand) => {
+    if (command.disabled) {
+      // The keyboard path must obey the same gate as exact-text submission;
+      // keep the draft instead of discarding it for a blocked command.
+      if (command.command === "/compact" && !gate.ok) {
+        store.dispatch({
+          type: "session/compactRejected",
+          reason: gate.reason,
+        });
+      }
+      return;
+    }
     store.dispatch({ type: "ui/composer", text: "" });
     command.run();
   };
@@ -44,6 +70,26 @@ export function Composer() {
   const send = () => {
     const trimmed = text.trim();
     if (!trimmed || !active || state.connection.status !== "ready") return;
+
+    const exact = exactSlashCommand(trimmed, commands);
+    if (exact) {
+      store.dispatch({ type: "ui/composer", text: "" });
+      if (exact.disabled) {
+        if (exact.command === "/compact" && !gate.ok) {
+          store.dispatch({ type: "session/compactRejected", reason: gate.reason });
+        }
+        return;
+      }
+      exact.run();
+      return;
+    }
+
+    if (isCompactInputWithArgs(trimmed)) {
+      store.dispatch({ type: "ui/composer", text: "" });
+      store.dispatch({ type: "session/compactRejected", reason: "args" });
+      return;
+    }
+
     controller.sendMessage(trimmed);
   };
 

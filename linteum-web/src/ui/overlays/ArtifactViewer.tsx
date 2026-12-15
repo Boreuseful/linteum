@@ -5,38 +5,7 @@ import { controller } from "../../transport/controller";
 import { Dialog } from "../common/Dialog";
 import { PanelLoading } from "../common/EmptyState";
 import { formatBytes } from "../common/format";
-
-function decodeChunks(chunks: string[]): Uint8Array {
-  const parts: Uint8Array[] = [];
-  for (const chunk of chunks) {
-    try {
-      const binary = atob(chunk);
-      const bytes = new Uint8Array(binary.length);
-      for (let index = 0; index < binary.length; index += 1) {
-        bytes[index] = binary.charCodeAt(index);
-      }
-      parts.push(bytes);
-    } catch {
-      // A malformed chunk is skipped; the command layer already validated refs.
-    }
-  }
-  const total = parts.reduce((size, part) => size + part.length, 0);
-  const output = new Uint8Array(total);
-  let offset = 0;
-  for (const part of parts) {
-    output.set(part, offset);
-    offset += part.length;
-  }
-  return output;
-}
-
-function looksBinary(bytes: Uint8Array): boolean {
-  const limit = Math.min(bytes.length, 8192);
-  for (let index = 0; index < limit; index += 1) {
-    if (bytes[index] === 0) return true;
-  }
-  return false;
-}
+import { decodeArtifactChunks, looksBinary } from "./artifactText";
 
 export function ArtifactViewer({
   artifactRef,
@@ -55,7 +24,10 @@ export function ArtifactViewer({
     if (!artifact) controller.readArtifact(artifactRef);
   }, [artifactRef, artifact]);
 
-  const bytes = useMemo(() => decodeChunks(artifact?.chunks ?? []), [artifact?.chunks]);
+  const bytes = useMemo(
+    () => decodeArtifactChunks(artifact?.chunks ?? []),
+    [artifact?.chunks],
+  );
   const binary = useMemo(() => looksBinary(bytes), [bytes]);
   const text = useMemo(
     () => (binary ? "" : new TextDecoder("utf-8", { fatal: false }).decode(bytes)),

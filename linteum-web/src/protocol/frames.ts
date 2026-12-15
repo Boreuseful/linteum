@@ -266,20 +266,91 @@ export type ViewFrame =
     })
   | (FrameMeta & {
       kind: "compaction.started";
+      requestId?: string;
       fromIndex?: number;
       toIndex?: number;
+      messageCount?: number;
       targetTokens?: number;
+      rangeTokens?: number;
+      estimatedTokens?: number;
       sourceDigest?: string;
+      reason?: string;
+      stability?: string;
     })
   | (FrameMeta & {
       kind: "compaction.applied";
+      requestId?: string;
       fromIndex?: number;
       toIndex?: number;
+      messageCount?: number;
       summary?: string;
-      summaryRef?: string;
+      summaryArtifact?: string;
+      summaryTruncated?: boolean;
+      /** Summary body tokens (wire `tokens`). */
+      summaryTokens?: number;
+      /** @deprecated transitional alias; removed in the domain model task. */
       tokens?: number;
+      rangeTokens?: number;
+      checkpointTokens?: number;
+      freedTokens?: number;
       summarizer?: string;
       fallback: boolean;
+      chunks?: number;
+      usage?: Record<string, unknown>;
+      promptVersion?: string;
+      checkpointVersion?: string;
+      reason?: string;
+      stability?: string;
+      errorInfo: ErrorInfo | null;
+    })
+  | (FrameMeta & {
+      kind: "compaction.failed";
+      requestId?: string;
+      fromIndex?: number;
+      toIndex?: number;
+      messageCount?: number;
+      stage?: string;
+      code?: string;
+      reason?: string;
+      stability?: string;
+      retryable: boolean;
+      viewChanged: boolean;
+      errorInfo: ErrorInfo | null;
+    })
+  | (FrameMeta & {
+      kind: "compaction.removed";
+      requestId?: string;
+      fromIndex?: number;
+      toIndex?: number;
+      reason?: string;
+    })
+  | (FrameMeta & {
+      kind: "reduction.started";
+      requestId?: string;
+      messageIndex?: number;
+      toolCallId?: string;
+      reason?: string;
+      originalTokens?: number;
+      targetTokens?: number;
+    })
+  | (FrameMeta & {
+      kind: "reduction.applied";
+      requestId?: string;
+      messageIndex?: number;
+      toolCallId?: string;
+      tokens?: number;
+      originalTokens?: number;
+      reducer?: string;
+    })
+  | (FrameMeta & {
+      kind: "reduction.failed";
+      requestId?: string;
+      messageIndex?: number;
+      toolCallId?: string;
+      stage?: string;
+      code?: string;
+      retryable: boolean;
+      viewChanged: boolean;
       errorInfo: ErrorInfo | null;
     })
   | (FrameMeta & { kind: "mode"; mode: ModeInfo })
@@ -691,23 +762,110 @@ export function parseFrame(frame: FrameEnvelope): ViewFrame | null {
       return {
         ...m,
         kind: "compaction.started",
+        requestId: asString(payload.request_id),
         fromIndex: asNumber(payload.from_index),
         toIndex: asNumber(payload.to_index),
+        messageCount: asNumber(payload.message_count),
         targetTokens: asNumber(payload.target_tokens),
+        rangeTokens: asNumber(payload.range_tokens),
+        estimatedTokens: asNumber(payload.estimated_tokens),
         sourceDigest: asString(payload.source_digest),
+        reason: asString(payload.reason),
+        stability: asString(payload.stability),
       };
 
-    case "compaction.applied":
+    case "compaction.applied": {
+      const summaryTokens = asNumber(payload.tokens);
       return {
         ...m,
         kind: "compaction.applied",
+        requestId: asString(payload.request_id),
         fromIndex: asNumber(payload.from_index),
         toIndex: asNumber(payload.to_index),
+        messageCount: asNumber(payload.message_count),
         summary: asString(payload.summary),
-        summaryRef: asString(payload.summary_ref),
-        tokens: asNumber(payload.tokens),
+        summaryArtifact: asString(payload.summary_artifact),
+        summaryTruncated: asBoolean(payload.summary_truncated),
+        summaryTokens,
+        // Transitional alias for the old card until the domain task lands.
+        tokens: summaryTokens,
+        rangeTokens: asNumber(payload.range_tokens),
+        checkpointTokens: asNumber(payload.checkpoint_tokens),
+        freedTokens: asNumber(payload.freed_tokens),
         summarizer: asString(payload.summarizer),
         fallback: asBoolean(payload.fallback),
+        chunks: asNumber(payload.chunks),
+        usage: asRecord(payload.usage),
+        promptVersion: asString(payload.prompt_version),
+        checkpointVersion: asString(payload.checkpoint_version),
+        reason: asString(payload.reason),
+        stability: asString(payload.stability),
+        errorInfo: asErrorInfo(payload.error_info),
+      };
+    }
+
+    case "compaction.failed":
+      return {
+        ...m,
+        kind: "compaction.failed",
+        requestId: asString(payload.request_id),
+        fromIndex: asNumber(payload.from_index),
+        toIndex: asNumber(payload.to_index),
+        messageCount: asNumber(payload.message_count),
+        stage: asString(payload.stage),
+        code: asString(payload.code),
+        reason: asString(payload.reason),
+        stability: asString(payload.stability),
+        retryable: asBoolean(payload.retryable),
+        viewChanged: asBoolean(payload.view_changed),
+        errorInfo: asErrorInfo(payload.error_info),
+      };
+
+    case "compaction.removed":
+      return {
+        ...m,
+        kind: "compaction.removed",
+        requestId: asString(payload.request_id),
+        fromIndex: asNumber(payload.from_index),
+        toIndex: asNumber(payload.to_index),
+        reason: asString(payload.reason),
+      };
+
+    case "reduction.started":
+      return {
+        ...m,
+        kind: "reduction.started",
+        requestId: asString(payload.request_id),
+        messageIndex: asNumber(payload.message_index),
+        toolCallId: asString(payload.tool_call_id),
+        reason: asString(payload.reason),
+        originalTokens: asNumber(payload.original_tokens),
+        targetTokens: asNumber(payload.target_tokens),
+      };
+
+    case "reduction.applied":
+      return {
+        ...m,
+        kind: "reduction.applied",
+        requestId: asString(payload.request_id),
+        messageIndex: asNumber(payload.message_index),
+        toolCallId: asString(payload.tool_call_id),
+        tokens: asNumber(payload.tokens),
+        originalTokens: asNumber(payload.original_tokens),
+        reducer: asString(payload.reducer),
+      };
+
+    case "reduction.failed":
+      return {
+        ...m,
+        kind: "reduction.failed",
+        requestId: asString(payload.request_id),
+        messageIndex: asNumber(payload.message_index),
+        toolCallId: asString(payload.tool_call_id),
+        stage: asString(payload.stage),
+        code: asString(payload.code),
+        retryable: asBoolean(payload.retryable),
+        viewChanged: asBoolean(payload.view_changed),
         errorInfo: asErrorInfo(payload.error_info),
       };
 

@@ -22,6 +22,8 @@ import {
   approvalDecideArgs,
   artifactReadArgs,
   childrenArgs,
+  compactArgs,
+  deleteLastCompactionArgs,
   configFallbackDeleteArgs,
   configFallbackMoveArgs,
   configFallbackSetArgs,
@@ -43,6 +45,7 @@ import {
   type PluginSummary,
 } from "../protocol/commands";
 import { CONTROL_FRAME_NAMES } from "../protocol/envelope";
+import { FEATURE_CONTEXT_COMPACT } from "../protocol/features";
 import { base64Bytes, type BackgroundTaskInfo, type SubagentInfo, type ViewFrame } from "../protocol/frames";
 import { makeActivity, pushActivity } from "./activity";
 import { removeApproval, upsertApproval } from "./approvals";
@@ -51,6 +54,9 @@ import { INITIAL_CONFIGURATION, configKeySection } from "./configuration";
 import { withAllowed } from "./plugins";
 import {
   applySnapshot,
+  canRequestCompaction,
+  canUndoCompaction,
+  finalizeHydrated,
   initialActiveSession,
   mergeUsage,
   phaseIsBusy,
@@ -61,10 +67,17 @@ import { toggleOpenPanel } from "./sidebar";
 import { mergeSubagent } from "./subagents";
 import {
   appendAssistantDelta,
+  appendCompletedError,
   appendError,
   appendNotice,
+  appendReductionApplied,
+  appendReductionFailure,
+  appendReductionStarted,
   appendUser,
   finalizeAssistant,
+  latestAppliedCompaction,
+  markStartedInterrupted,
+  removeCompaction,
   startAssistant,
   upsertCompaction,
   upsertSubagentItem,
@@ -74,6 +87,7 @@ import type {
   Action,
   ActiveSessionState,
   AppState,
+  CompactionCommandState,
   Effect,
   NoticeItem,
   OverlayState,
@@ -415,7 +429,11 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
     case "agent.completed":
       next = { ...next, round: frame.round ?? next.round };
       if (frame.finish === "error" && frame.errorInfo) {
-        next = { ...next, lastError: frame.errorInfo };
+        next = {
+          ...next,
+          lastError: frame.errorInfo,
+          transcript: appendCompletedError(next.transcript, frame),
+        };
       }
       break;
 
@@ -524,9 +542,151 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
       break;
     }
 
-    case "compaction.started":
+    case "compaction.started": {
+      // A frame without request correlation is unsupported: no card and no
+      // command/banner side effects.  A removed record must not be resurrected
+      // by a late or replayed start frame.
+      if (
+        !frame.requestId ||
+        next.removedCompactions?.has(frame.requestId)
+      ) {
+        break;
+      }
+      const startedAt = next.compactionCommand?.startedAt ?? Date.now();
+      next = {
+        ...next,
+        transcript: upsertCompaction(next.transcript, frame),
+        compactionCommand: next.compactionCommand
+          ? {
+              state: "accepted",
+              stage: "compaction",
+              requestId: frame.requestId,
+              startedAt,
+            }
+          : null,
+      };
+      break;
+    }
+
     case "compaction.applied":
-      next = { ...next, transcript: upsertCompaction(next.transcript, frame) };
+      if (
+        !frame.requestId ||
+        next.removedCompactions?.has(frame.requestId)
+      ) {
+        break;
+      }
+      next = {
+        ...next,
+        transcript: upsertCompaction(next.transcript, frame),
+        compactionCommand: null,
+        // The committed checkpoint changed the derived view.
+        context: null,
+        contextLoading: false,
+        contextError: null,
+      };
+      break;
+
+    case "compaction.removed": {
+      if (!frame.requestId) break;
+      const requestId = frame.requestId;
+      const alreadyRemoved = next.removedCompactions?.has(requestId) ?? false;
+      const hadCard = next.transcript.some(
+        (item) => item.kind === "compaction" && item.requestId === requestId,
+      );
+      const removedCompactions = new Set(next.removedCompactions ?? []);
+      removedCompactions.add(requestId);
+      next = {
+        ...next,
+        transcript: removeCompaction(next.transcript, requestId),
+        compactionCommand:
+          next.compactionCommand?.state === "removing"
+            ? null
+            : next.compactionCommand,
+        removedCompactions,
+        // The summary overlay is gone from future plans.
+        context: null,
+        contextLoading: false,
+        contextError: null,
+      };
+      if (!alreadyRemoved || hadCard) {
+        ui = {
+          ...ui,
+          activity: pushActivity(
+            ui.activity,
+            makeActivity(
+              "notice",
+              "Compaction undone. Trimmed tool output remains trimmed.",
+            ),
+          ),
+        };
+      }
+      break;
+    }
+
+    case "compaction.failed":
+      if (
+        !frame.requestId ||
+        next.removedCompactions?.has(frame.requestId)
+      ) {
+        break;
+      }
+      next = {
+        ...next,
+        transcript: upsertCompaction(next.transcript, frame),
+        compactionCommand: null,
+      };
+      ui = {
+        ...ui,
+        activity: pushActivity(
+          ui.activity,
+          makeActivity(
+            "error",
+            `compaction failed: ${frame.stage ?? "unknown"} ${frame.code ?? ""}`.trim(),
+          ),
+        ),
+      };
+      break;
+
+    case "reduction.started":
+      next = {
+        ...next,
+        transcript: appendReductionStarted(next.transcript, frame),
+      };
+      break;
+
+    case "reduction.applied":
+      next = {
+        ...next,
+        transcript: appendReductionApplied(next.transcript, frame),
+        // The reduction changed the derived view.
+        context: null,
+        contextLoading: false,
+        contextError: null,
+      };
+      break;
+
+    case "reduction.failed":
+      next = {
+        ...next,
+        transcript: appendReductionFailure(next.transcript, frame),
+        compactionCommand: next.compactionCommand
+          ? {
+              ...next.compactionCommand,
+              state: "accepted",
+              reductionFailed: true,
+            }
+          : null,
+      };
+      ui = {
+        ...ui,
+        activity: pushActivity(
+          ui.activity,
+          makeActivity(
+            "notice",
+            `tool output reduction failed: ${frame.stage ?? "unknown"} ${frame.code ?? ""}`.trim(),
+          ),
+        ),
+      };
       break;
 
     case "mode": {
@@ -573,12 +733,29 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
       break;
     }
 
-    case "phase.changed":
+    case "phase.changed": {
+      const terminalPhase = frame.to === "idle" || frame.to === "paused";
+      const compactionCommand =
+        terminalPhase &&
+        next.compactionCommand &&
+        next.compactionCommand.state !== "rejected" &&
+        next.compactionCommand.state !== "removing"
+          ? {
+              ...next.compactionCommand,
+              state: "rejected" as const,
+              reason: "not_started",
+              startedAt: Date.now(),
+            }
+          : next.compactionCommand;
       next = {
         ...next,
         phase: frame.to,
         busy: phaseIsBusy(frame.to),
         streaming: frame.to === "idle" ? null : next.streaming,
+        compactionCommand,
+        transcript: terminalPhase
+          ? markStartedInterrupted(next.transcript)
+          : next.transcript,
       };
       catalog = {
         ...catalog,
@@ -587,6 +764,7 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
         ),
       };
       break;
+    }
 
     case "error":
       next = {
@@ -766,6 +944,36 @@ export function reduce(state: AppState, action: Action): Reduced {
           if (action.error.code !== "E_CONNECTION_CLOSED") {
             active = { ...active, hydrating: false, lastError: action.error };
           }
+        } else if (
+          action.name === "session.compact" &&
+          active.compactionCommand?.state === "sending"
+        ) {
+          active = {
+            ...active,
+            compactionCommand: {
+              state: "rejected",
+              code: action.error.code,
+              message: action.error.message,
+              retryable: action.error.retryable === true,
+              startedAt: Date.now(),
+            },
+          };
+        } else if (
+          action.name === "session.compaction.delete_last" &&
+          active.compactionCommand?.state === "removing"
+        ) {
+          active = {
+            ...active,
+            compactionCommand: {
+              state: "rejected",
+              requestId: active.compactionCommand.requestId,
+              removal: true,
+              code: action.error.code,
+              message: action.error.message,
+              retryable: action.error.retryable === true,
+              startedAt: Date.now(),
+            },
+          };
         }
       }
       let configuration = state.configuration;
@@ -935,12 +1143,27 @@ export function reduce(state: AppState, action: Action): Reduced {
           effect.name === "session.subscribe" &&
           effect.sessionId === nextActive.id,
       );
+      const finalized = finalizeHydrated(nextActive, { defer: resubscribe });
+      const effects = [...reduced.effects];
+      if (
+        !resubscribe &&
+        state.connection.features.includes(FEATURE_CONTEXT_COMPACT)
+      ) {
+        // The compaction gate needs the effective policy block; fetch it with
+        // the session activation, not only when the sidebar panel opens.
+        effects.push({
+          type: "command",
+          name: "session.context",
+          args: { include_messages: false },
+          sessionId: nextActive.id,
+        });
+      }
       return {
         state: {
           ...reduced.state,
-          active: { ...nextActive, hydrating: resubscribe },
+          active: { ...finalized, hydrating: resubscribe },
         },
-        effects: reduced.effects,
+        effects,
       };
     }
 
@@ -1653,6 +1876,295 @@ export function reduce(state: AppState, action: Action): Reduced {
           },
         ],
       };
+
+    case "intent/undoCompaction": {
+      if (!state.active) return noEffects(state);
+      const gate = canUndoCompaction(state, action.requestId);
+      if (!gate.ok) {
+        return {
+          state: {
+            ...state,
+            active: {
+              ...state.active,
+              compactionCommand: {
+                state: "rejected",
+                reason: gate.reason,
+                requestId: action.requestId,
+                removal: true,
+                startedAt: Date.now(),
+              },
+            },
+          },
+          effects: [],
+        };
+      }
+      return {
+        state: {
+          ...state,
+          active: {
+            ...state.active,
+            compactionCommand: {
+              state: "removing",
+              requestId: action.requestId,
+              removal: true,
+              startedAt: Date.now(),
+            },
+          },
+        },
+        effects: [
+          {
+            type: "command",
+            name: "session.compaction.delete_last",
+            args: deleteLastCompactionArgs(action.requestId),
+            sessionId: state.active.id,
+          },
+        ],
+      };
+    }
+
+    case "session/deleteLastCompactionResult": {
+      if (!state.active || action.result.sessionId !== state.active.id) {
+        return noEffects(state);
+      }
+      const current = state.active.compactionCommand;
+      if (!current || current.state !== "removing") {
+        return noEffects(state);
+      }
+      const result = action.result;
+      const targetId =
+        result.requestId ??
+        current.requestId ??
+        latestAppliedCompaction(state.active.transcript)?.requestId;
+      const refreshContext: Effect = {
+        type: "command",
+        name: "session.context",
+        args: { include_messages: false },
+        sessionId: state.active.id,
+      };
+      if (result.removed) {
+        const removedCompactions = new Set(
+          state.active.removedCompactions ?? [],
+        );
+        if (targetId) removedCompactions.add(targetId);
+        return {
+          state: {
+            ...state,
+            ui: {
+              ...state.ui,
+              activity: pushActivity(
+                state.ui.activity,
+                makeActivity(
+                  "notice",
+                  "Compaction undone. Trimmed tool output remains trimmed.",
+                ),
+              ),
+            },
+            active: {
+              ...state.active,
+              transcript: targetId
+                ? removeCompaction(state.active.transcript, targetId)
+                : state.active.transcript,
+              removedCompactions,
+              compactionCommand: null,
+              context: null,
+              contextLoading: true,
+              contextError: null,
+            },
+          },
+          effects: [refreshContext],
+        };
+      }
+      const reason = result.reason ?? "unknown";
+      const message =
+        reason === "none"
+          ? "There is no compaction to undo."
+          : reason === "not_latest"
+            ? "The compaction list changed; refresh and try again."
+            : reason === "publish_failed"
+              ? "Compaction removal failed to publish; nothing changed."
+              : `Compaction removal was rejected (${reason}).`;
+      return {
+        state: {
+          ...state,
+          ui: {
+            ...state.ui,
+            activity: pushActivity(
+              state.ui.activity,
+              makeActivity("notice", message),
+            ),
+          },
+          active: {
+            ...state.active,
+            compactionCommand: {
+              state: "rejected",
+              reason,
+              requestId: targetId,
+              removal: true,
+              startedAt: Date.now(),
+            },
+            context: null,
+            contextLoading: true,
+            contextError: null,
+          },
+        },
+        effects: [refreshContext],
+      };
+    }
+
+    case "intent/compact": {
+      if (!state.active) return noEffects(state);
+      const gate = canRequestCompaction(state);
+      if (!gate.ok) {
+        return {
+          state: {
+            ...state,
+            active: {
+              ...state.active,
+              compactionCommand: {
+                state: "rejected",
+                reason: gate.reason,
+                startedAt: Date.now(),
+              },
+            },
+          },
+          effects: [],
+        };
+      }
+      return {
+        state: {
+          ...state,
+          active: {
+            ...state.active,
+            compactionCommand: { state: "sending", startedAt: Date.now() },
+          },
+          ui: { ...state.ui, composer: "" },
+        },
+        effects: [
+          {
+            type: "command",
+            name: "session.compact",
+            args: compactArgs(),
+            sessionId: state.active.id,
+          },
+        ],
+      };
+    }
+
+    case "session/compactResult": {
+      if (!state.active || action.result.sessionId !== state.active.id) {
+        return noEffects(state);
+      }
+      const current = state.active.compactionCommand;
+      // A frame may have arrived first and cleared the banner.
+      if (!current || current.state !== "sending") return noEffects(state);
+
+      const result = action.result;
+      const compactionCommand: CompactionCommandState = result.requested
+        ? {
+            state: "accepted",
+            stage:
+              result.stage === "reduction" || result.stage === "compaction"
+                ? result.stage
+                : undefined,
+            requestId: result.requestId,
+            contextTokens: result.contextTokens,
+            startedAt: current.startedAt,
+          }
+        : {
+            state: "rejected",
+            reason: result.reason ?? "unknown",
+            contextTokens: result.contextTokens,
+            startedAt: Date.now(),
+          };
+
+      let ui = state.ui;
+      if (
+        !result.requested &&
+        (result.reason === "publish_failed" || result.reason === "invalid_state")
+      ) {
+        ui = {
+          ...ui,
+          activity: pushActivity(
+            ui.activity,
+            makeActivity(
+              "error",
+              `session.compact did not start: ${result.reason ?? "unknown"}`,
+            ),
+          ),
+        };
+      }
+
+      return {
+        state: { ...state, ui, active: { ...state.active, compactionCommand } },
+        effects: [],
+      };
+    }
+
+    case "session/compactRejected":
+      if (!state.active) return noEffects(state);
+      return {
+        state: {
+          ...state,
+          active: {
+            ...state.active,
+            compactionCommand: {
+              state: "rejected",
+              reason: action.reason,
+              startedAt: Date.now(),
+            },
+          },
+        },
+        effects: [],
+      };
+
+    case "session/compactTimeout": {
+      const current = state.active?.compactionCommand;
+      if (
+        !state.active ||
+        !current ||
+        current.startedAt !== action.startedAt ||
+        current.state !== "accepted"
+      ) {
+        return noEffects(state);
+      }
+      return {
+        state: {
+          ...state,
+          ui: {
+            ...state.ui,
+            activity: pushActivity(
+              state.ui.activity,
+              makeActivity(
+                "notice",
+                "compaction command timed out waiting for a compaction frame",
+              ),
+            ),
+          },
+          active: {
+            ...state.active,
+            compactionCommand: {
+              ...current,
+              state: "not_started",
+              reason: "not_started",
+              timedOut: true,
+              startedAt: Date.now(),
+            },
+          },
+        },
+        effects: [],
+      };
+    }
+
+    case "session/compactDismiss": {
+      const current = state.active?.compactionCommand;
+      if (!state.active || !current || current.startedAt !== action.startedAt) {
+        return noEffects(state);
+      }
+      return {
+        state: { ...state, active: { ...state.active, compactionCommand: null } },
+        effects: [],
+      };
+    }
 
     case "intent/approvalDecide":
       if (!state.active) return noEffects(state);

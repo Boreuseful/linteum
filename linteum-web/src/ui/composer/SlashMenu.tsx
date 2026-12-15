@@ -1,16 +1,85 @@
 import { useStrings } from "../../hooks/useStrings";
 import { store } from "../../hooks/useStore";
+import type { CompactBlockReason, CompactGate } from "../../state/session";
 import { controller } from "../../transport/controller";
 import type { Strings } from "../../strings";
 
 export interface SlashCommand {
   command: string;
   label: string;
+  /** When true the item is visible but cannot run. */
+  disabled?: boolean;
+  /** Short reason shown next to a disabled item. */
+  hint?: string;
   run: () => void;
 }
 
-export function slashCommands(strings: Strings): SlashCommand[] {
+export interface SlashCommandContext {
+  /** Whether an active session exists (controls visibility). */
+  showCompact: boolean;
+  /** Gate result for the compact command. */
+  compact: CompactGate;
+  strings: Strings;
+}
+
+export function compactBlockHint(
+  strings: Strings,
+  reason: CompactBlockReason,
+): string {
+  switch (reason) {
+    case "offline":
+      return strings.chat.compactionRejectOffline;
+    case "no_session":
+      return strings.chat.compactionRejectNoSession;
+    case "unsupported":
+      return strings.chat.compactionRejectUnsupported;
+    case "replaying":
+      return strings.chat.compactionRejectReplaying;
+    case "subagent":
+      return strings.chat.compactionRejectSubagent;
+    case "in_flight":
+      return strings.chat.compactionRejectInFlight;
+    case "busy":
+      return strings.chat.compactionRejectBusy;
+    case "not_idle":
+      return strings.chat.compactionRejectNotIdle;
+    case "disabled":
+      return strings.chat.compactionRejectDisabled;
+  }
+}
+
+export function exactSlashCommand(
+  text: string,
+  commands: SlashCommand[],
+): SlashCommand | null {
+  const trimmed = text.trim();
+  return commands.find((command) => command.command === trimmed) ?? null;
+}
+
+/** `/compact` takes no arguments; `/compact foo` must not become a message. */
+export function isCompactInputWithArgs(text: string): boolean {
+  return /^\/compact\s+\S/.test(text.trim());
+}
+
+export function slashCommands(
+  strings: Strings,
+  context?: SlashCommandContext,
+): SlashCommand[] {
+  const compact: SlashCommand[] = context?.showCompact
+    ? [
+        {
+          command: "/compact",
+          label: strings.slash.compact,
+          disabled: !context.compact.ok,
+          hint: context.compact.ok
+            ? undefined
+            : compactBlockHint(strings, context.compact.reason),
+          run: () => controller.compact(),
+        },
+      ]
+    : [];
   return [
+    ...compact,
     {
       command: "/new",
       label: strings.slash.newSession,
@@ -125,14 +194,24 @@ export function SlashMenu({
           key={command.command}
           role="option"
           aria-selected={index === activeIndex}
-          className={`slash-item${index === activeIndex ? " active" : ""}`}
+          aria-disabled={command.disabled ? true : undefined}
+          disabled={command.disabled}
+          className={`slash-item${index === activeIndex ? " active" : ""}${
+            command.disabled ? " disabled" : ""
+          }`}
+          title={command.hint}
           onMouseEnter={() => onHover(index)}
           onMouseDown={(event) => {
             event.preventDefault();
-            onSelect(command);
+            if (!command.disabled) onSelect(command);
           }}
         >
-          <code>{command.command}</code>
+          <span className="slash-command">
+            <code>{command.command}</code>
+            {command.hint ? (
+              <span className="slash-hint">{command.hint}</span>
+            ) : null}
+          </span>
           <span>{command.label}</span>
         </button>
       ))}

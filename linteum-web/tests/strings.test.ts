@@ -32,3 +32,29 @@ describe("strings", () => {
     expect(resolveLocale(null, "en-GB")).toBe("en");
   });
 });
+
+describe("compaction copy", () => {
+  it("adds the compaction copy to both locales", () => {
+    for (const key of [
+      "compactionStarted",
+      "compactionAppliedTitle",
+      "compactionFailedTitle",
+      "compactionInterruptedTitle",
+      "compactionMessages",
+      "compactionRangeTokens",
+      "compactionFreedTokens",
+      "compactionSummaryTokens",
+      "compactionBannerHide",
+      "compactionRejectTimedOut",
+    ] as const) {
+      expect(en.chat[key]).toBeTruthy();
+      expect(zhCN.chat[key]).toBeTruthy();
+    }
+    expect(en.overlays.compactionSummaryTitle).toBeTruthy();
+    expect(zhCN.overlays.compactionSummaryTitle).toBeTruthy();
+    expect(en.slash.compact).toBeTruthy();
+    expect(zhCN.slash.compact).toBeTruthy();
+    expect(en.settings.contextPolicyPassthrough).toBeTruthy();
+    expect(zhCN.settings.contextPolicyPassthrough).toBeTruthy();
+  });
+});

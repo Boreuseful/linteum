@@ -1,9 +1,11 @@
 import type { ErrorInfo } from "../protocol/envelope";
 import type { WorkspaceFileResult } from "../workspace";
 import type {
+  CompactResult,
   ConfigGetResult,
   ConfigSetResult,
   ContextInfo,
+  DeleteLastCompactionResult,
   ModeInfo,
   PluginChange,
   PluginSummary,
@@ -74,7 +76,9 @@ export type OverlayState =
   | { kind: "model-picker" }
   | { kind: "plugin-detail"; pluginId: string }
   | { kind: "child-context"; childId: string; title?: string }
-  | { kind: "artifact"; ref: string; title?: string };
+  | { kind: "artifact"; ref: string; title?: string }
+  | { kind: "compaction-summary"; itemId: string }
+  | { kind: "compaction-undo"; requestId: string };
 
 export type UiPage = "chat" | "settings";
 
@@ -179,16 +183,61 @@ export interface SubagentItem extends ItemBase {
   subagent: SubagentInfo;
 }
 
+export type CompactionStatus =
+  | "started"
+  | "applied"
+  | "failed"
+  | "interrupted";
+
 export interface CompactionItem extends ItemBase {
   kind: "compaction";
-  status: "started" | "applied";
+  status: CompactionStatus;
+  /** Request correlation; frames without one are dropped before this type. */
+  requestId: string;
   fromIndex?: number;
   toIndex?: number;
+  messageCount?: number;
+  targetTokens?: number;
+  estimatedTokens?: number;
+  sourceDigest?: string;
+  reason?: string;
+  stability?: string;
   summary?: string;
-  summaryRef?: string;
-  tokens?: number;
+  summaryArtifact?: string;
+  summaryTruncated?: boolean;
+  /** Wire `tokens`: summary body tokens. */
+  summaryTokens?: number;
+  rangeTokens?: number;
+  checkpointTokens?: number;
+  freedTokens?: number;
+  summarizer?: string;
   fallback?: boolean;
+  chunks?: number;
+  usage?: Record<string, unknown>;
+  promptVersion?: string;
+  checkpointVersion?: string;
+  stage?: string;
+  code?: string;
+  retryable?: boolean;
+  viewChanged?: boolean;
   errorInfo?: ErrorInfo | null;
+}
+
+export interface CompactionCommandState {
+  state: "sending" | "accepted" | "rejected" | "not_started" | "removing";
+  stage?: "reduction" | "compaction";
+  /** Transaction correlation from the command result (v2 gateways). */
+  requestId?: string;
+  reason?: string;
+  code?: string;
+  message?: string;
+  retryable?: boolean;
+  contextTokens?: number;
+  reductionFailed?: boolean;
+  timedOut?: boolean;
+  /** True while this state belongs to `session.compaction.delete_last`. */
+  removal?: boolean;
+  startedAt: number;
 }
 
 export interface NoticeItem extends ItemBase {
@@ -252,6 +301,13 @@ export interface ActiveSessionState {
   contextLoading: boolean;
   contextError: ErrorInfo | null;
   tasksLoading: boolean;
+  /** Transient manual-compaction command state; never persisted. */
+  compactionCommand: CompactionCommandState | null;
+  /**
+   * Request ids whose `compaction.removed` frame was already applied. Late or
+   * replayed started/applied frames for these ids must not resurrect a card.
+   */
+  removedCompactions?: Set<string>;
 }
 
 /** Result of the last successful `plugin.enable` / `plugin.disable`. */
@@ -405,6 +461,13 @@ export type Action =
   | { type: "session/childrenLoaded"; parentSessionId: string; sessions: SessionInfo[] }
   | { type: "intent/send"; text: string }
   | { type: "intent/interrupt" }
+  | { type: "intent/compact" }
+  | { type: "intent/undoCompaction"; requestId?: string }
+  | { type: "session/deleteLastCompactionResult"; result: DeleteLastCompactionResult }
+  | { type: "session/compactResult"; result: CompactResult }
+  | { type: "session/compactRejected"; reason: string }
+  | { type: "session/compactTimeout"; startedAt: number }
+  | { type: "session/compactDismiss"; startedAt: number }
   | { type: "intent/approvalDecide"; callId: string; decision: "grant" | "deny"; reason?: string }
   | { type: "intent/taskStop"; taskId: string }
   | { type: "intent/modeSet"; modeName: string }

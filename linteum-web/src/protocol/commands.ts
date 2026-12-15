@@ -7,6 +7,7 @@ import {
   asRecord,
   asString,
   asStringArray,
+  isRecord,
   PROTOCOL_VERSION,
 } from "./envelope";
 
@@ -136,6 +137,32 @@ export interface PluginChange {
   error?: PluginErrorInfo;
 }
 
+export interface CompactionLatestInfo {
+  request_id: string;
+  from_index?: number;
+  to_index?: number;
+  reason?: string;
+  message_count?: number;
+  freed_tokens?: number;
+}
+
+/** Effective context-compaction policy (current `session.context` block). */
+export interface CompactionPolicyInfo {
+  enabled: boolean;
+  policy: string;
+  window_tokens?: number;
+  trigger_tokens?: number;
+  hard_limit_tokens?: number;
+  compact_to_tokens?: number;
+  keep_last_messages?: number;
+  tool_output_max_tokens?: number;
+  summary_profile?: string;
+  latest?: CompactionLatestInfo | null;
+  count?: number;
+  reductions?: number;
+  pending?: string;
+}
+
 export interface ContextInfo {
   session_id: string;
   kind: string;
@@ -145,6 +172,8 @@ export interface ContextInfo {
   system_blocks_included: boolean;
   digest: string;
   estimated_tokens: number;
+  /** Present on v2 gateways; absent on older gateways. */
+  compaction?: CompactionPolicyInfo;
   /** One bounded page of provider-facing messages. */
   messages: unknown[];
   /** Total provider-facing messages in the full plan (not just this page). */
@@ -159,6 +188,29 @@ export interface ContextInfo {
 
 export interface ContextResult {
   context: ContextInfo;
+}
+
+/** Result of `session.compact`; acceptance only, not the summary outcome. */
+export interface CompactResult {
+  sessionId: string;
+  requested: boolean;
+  reason?: string;
+  stage?: string;
+  requestId?: string;
+  fromIndex?: number;
+  toIndex?: number;
+  contextTokens?: number;
+}
+
+/** Result of `session.compaction.delete_last` (phase-3 management API). */
+export interface DeleteLastCompactionResult {
+  sessionId: string;
+  removed: boolean;
+  reason?: string;
+  requestId?: string;
+  fromIndex?: number;
+  toIndex?: number;
+  latest?: string;
 }
 
 export interface TaskInfo {
@@ -252,6 +304,18 @@ export function approvalDecideArgs(
 
 export function modeSetArgs(modeName: string): Record<string, unknown> {
   return { mode: modeName };
+}
+
+/** `session.compact` takes no arguments; the session id rides on the envelope. */
+export function compactArgs(): Record<string, unknown> {
+  return {};
+}
+
+/** `session.compaction.delete_last`; the id is optional (latest wins). */
+export function deleteLastCompactionArgs(
+  requestId?: string,
+): Record<string, unknown> {
+  return requestId ? { request_id: requestId } : {};
 }
 
 export function profileSetArgs(profile: string): Record<string, unknown> {
@@ -393,6 +457,36 @@ export function pluginSetAllowedArgs(
   return { ids: [...ids], mode };
 }
 
+function parseCompactionPolicy(value: unknown): CompactionPolicyInfo | undefined {
+  if (!isRecord(value)) return undefined;
+  const latestRaw = asRecord(value.latest);
+  const latest = asString(latestRaw.request_id)
+    ? {
+        request_id: asString(latestRaw.request_id) ?? "",
+        from_index: asNumber(latestRaw.from_index),
+        to_index: asNumber(latestRaw.to_index),
+        reason: asString(latestRaw.reason),
+        message_count: asNumber(latestRaw.message_count),
+        freed_tokens: asNumber(latestRaw.freed_tokens),
+      }
+    : null;
+  return {
+    enabled: asBoolean(value.enabled),
+    policy: asString(value.policy) ?? "passthrough",
+    window_tokens: asNumber(value.window_tokens),
+    trigger_tokens: asNumber(value.trigger_tokens),
+    hard_limit_tokens: asNumber(value.hard_limit_tokens),
+    compact_to_tokens: asNumber(value.compact_to_tokens),
+    keep_last_messages: asNumber(value.keep_last_messages),
+    tool_output_max_tokens: asNumber(value.tool_output_max_tokens),
+    summary_profile: asString(value.summary_profile),
+    latest,
+    count: asNumber(value.count),
+    reductions: asNumber(value.reductions),
+    pending: asString(value.pending),
+  };
+}
+
 export function parseContextInfo(value: unknown): ContextInfo | null {
   const record = asRecord(value);
   const sessionId = asString(record.session_id);
@@ -407,6 +501,7 @@ export function parseContextInfo(value: unknown): ContextInfo | null {
     system_blocks_included: asBoolean(record.system_blocks_included),
     digest: asString(record.digest) ?? "",
     estimated_tokens: asNumber(record.estimated_tokens) ?? 0,
+    compaction: parseCompactionPolicy(record.compaction),
     messages,
     // Older gateways return the whole plan and no paging fields.
     messages_total: asNumber(record.messages_total) ?? messages.length,
@@ -415,6 +510,39 @@ export function parseContextInfo(value: unknown): ContextInfo | null {
     has_more: asBoolean(record.has_more),
     truncated: asBoolean(record.truncated),
     tools: asStringArray(record.tools),
+  };
+}
+
+export function parseCompactResult(value: unknown): CompactResult | null {
+  const record = asRecord(value);
+  const sessionId = asString(record.session_id);
+  if (!sessionId) return null;
+  return {
+    sessionId,
+    requested: asBoolean(record.requested),
+    reason: asString(record.reason),
+    stage: asString(record.stage),
+    requestId: asString(record.request_id),
+    fromIndex: asNumber(record.from_index),
+    toIndex: asNumber(record.to_index),
+    contextTokens: asNumber(record.context_tokens),
+  };
+}
+
+export function parseDeleteLastCompactionResult(
+  value: unknown,
+): DeleteLastCompactionResult | null {
+  const record = asRecord(value);
+  const sessionId = asString(record.session_id);
+  if (!sessionId) return null;
+  return {
+    sessionId,
+    removed: asBoolean(record.removed),
+    reason: asString(record.reason),
+    requestId: asString(record.request_id),
+    fromIndex: asNumber(record.from_index),
+    toIndex: asNumber(record.to_index),
+    latest: asString(record.latest),
   };
 }
 

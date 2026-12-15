@@ -15,6 +15,7 @@ import {
   sectionMatches,
 } from "../src/ui/settings/sections";
 import { ProvidersSection, SettingsPage } from "../src/ui/layout/SettingsPage";
+import { contextPolicyNoticeText } from "../src/ui/settings/ContextPolicyNotice";
 
 function spec(overrides: Partial<ConfigFieldSpec>): ConfigFieldSpec {
   return {
@@ -521,5 +522,33 @@ describe("ProvidersSection profiles", () => {
     seedProfiles();
     const html = renderToStaticMarkup(<ProvidersSection />);
     expect(html.split(en.settings.profileEdit).length - 1).toBe(2);
+  });
+});
+
+describe("context compaction settings", () => {
+  it("orders and titles the context section", () => {
+    const sections = buildConfigSections({
+      version: 1,
+      sections: [{
+        key: "agent.context",
+        title: "Context",
+        title_i18n: {},
+        fields: [
+          spec({ key: "agent.context.summary_profile", type: "str" }),
+          spec({ key: "agent.context.policy", type: "enum", enum: ["passthrough", "compacting"] }),
+        ],
+      }],
+    });
+    expect(sections[0].title).toBe("Context compaction");
+    expect(sections[0].fields.map((f) => f.key)).toEqual([
+      "agent.context.policy", "agent.context.summary_profile",
+    ]);
+    expect(sections[0].fields[1].advanced).toBe(true);
+  });
+
+  it("explains passthrough and compacting policies", () => {
+    expect(contextPolicyNoticeText(en, "passthrough")).toContain(en.settings.contextPolicyPassthrough);
+    expect(contextPolicyNoticeText(en, "compacting")).toContain(en.settings.contextPolicyCompacting);
+    expect(contextPolicyNoticeText(en, undefined)).toBeNull();
   });
 });
