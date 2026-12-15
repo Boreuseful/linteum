@@ -120,6 +120,7 @@ agent:
       timeout: 60.0
       temperature: 0.7
       max_tokens: 4096
+      context_window: 0           # model window tokens; 0 = unknown
       top_p: null
       reasoning_effort: null      # e.g. low | medium | high
       thinking: null              # provider-specific toggle
@@ -140,10 +141,21 @@ agent:
 
   context:
     policy: passthrough           # passthrough | compacting
-    max_tokens: 120000            # used when policy=compacting
-    compact_to_tokens: 80000
+    max_tokens: 120000            # explicit input budget; 0 = unset
+    compact_to_tokens: 80000      # post-compaction target; 0 = 70% of trigger
     keep_last_messages: 8
-    max_summary_tokens: 4000
+    max_summary_tokens: 4000      # >= 1, below the compact target
+    window_tokens: 0              # 0 = profile context_window / host resolver
+    trigger_ratio: 0.8            # fraction of the window that triggers compaction
+    output_reserve_tokens: 0      # 0 = profile max_tokens + 1024
+    safety_margin_tokens: 8000    # margin kept below the hard limit
+    tool_output_max_tokens: 0     # 0 = reduction off; otherwise >= 256
+    tail_budget_tokens: 0         # 0 = 16% of (window - output reserve)
+    summary_input_ratio: 0.7      # summary call input / summarizer window
+    chunk_input_ratio: 0.6        # chunk input / summarizer window
+    max_summary_chunks: 16
+    allow_fallback: true          # deterministic fallback on summary failure
+    summary_profile: ""           # empty = deterministic summarizer
 
   tools:
     approval: ask                 # ask | allow | deny
@@ -226,6 +238,48 @@ falls back to the parent's live registry, and an empty `allowed_model_profiles`
 allows only `default_model_profile`. Children cannot spawn further children, are
 hidden from `session.list` unless `include_subagents=true`, and share the root
 session's lease.
+
+### Context compaction
+
+With `agent.context.policy: passthrough` (the default), compaction is disabled
+and `/compact` is rejected. With `policy: compacting`, the context builder
+measures every request against two token limits:
+
+- `trigger_tokens` is the smallest of `int(window_tokens * trigger_ratio)`,
+  `window_tokens - output_reserve_tokens - safety_margin_tokens`, and an
+  explicit `max_tokens` (when greater than 0).
+- `hard_limit_tokens` is the smaller of `window_tokens - output_reserve_tokens`
+  and an explicit `max_tokens` (when greater than 0).
+
+The model window resolves from `agent.context.window_tokens`, then the default
+profile's `context_window`, then a host resolver. When the window is unknown,
+`max_tokens` is the only cap; `policy: compacting` requires either a resolved
+window or `max_tokens > 0`. When the window is known,
+`output_reserve_tokens: 0` resolves to the profile's `max_tokens + 1024`.
+`compact_to_tokens` must stay below the trigger and `0` derives 70% of it;
+`max_summary_tokens` must be at least 1 and below the compact target.
+
+`tool_output_max_tokens` enables deterministic head/tail trimming of the
+largest over-budget tool output (one attempt per cycle); `0` disables it,
+otherwise it must be at least 256. Trimmed text is replaced with a marker while
+the original remains in session history. `keep_last_messages` guards the recent
+tail, and `tail_budget_tokens` is the preferred recent-tail size during range
+selection (`0` derives 16% of `window_tokens - output_reserve_tokens` when the
+window is known).
+
+Summary generation is deterministic by default. Setting `summary_profile` to a
+name in `agent.profiles` uses that profile's provider/model for summary calls
+and requires a positive resolved window (`agent.context.window_tokens` or the
+summary profile's `context_window`); an unknown profile is a configuration
+error. `summary_input_ratio` caps the input of one summary call to that fraction
+of the summarizer window, `chunk_input_ratio` bounds each chunk when a range is
+split, and `max_summary_chunks` caps the number of chunks. With
+`allow_fallback: true` (the default), a failed primary summarizer falls back to
+the deterministic summarizer; `false` reports the compaction failure instead.
+
+Clients expose `/compact` (compact now), `/compactions` (browse history and
+summaries), and `/compactions undo [request_id]` (drop the latest record).
+Undo never restores trimmed tool output or rewrites replies already produced.
 
 ### Capability plugins
 

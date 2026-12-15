@@ -113,6 +113,7 @@ agent:
       timeout: 60.0
       temperature: 0.7
       max_tokens: 4096
+      context_window: 0           # 模型上下文窗口 tokens；0 = 未知
       top_p: null
       reasoning_effort: null      # 例如 low | medium | high
       thinking: null              # provider 专用开关
@@ -133,10 +134,21 @@ agent:
 
   context:
     policy: passthrough           # passthrough | compacting
-    max_tokens: 120000            # policy=compacting 时使用
-    compact_to_tokens: 80000
+    max_tokens: 120000            # 显式输入预算；0 = 不设置
+    compact_to_tokens: 80000      # 压缩后目标；0 = 触发阈值的 70%
     keep_last_messages: 8
-    max_summary_tokens: 4000
+    max_summary_tokens: 4000      # >= 1 且小于压缩目标
+    window_tokens: 0              # 0 = 使用 profile context_window / 宿主解析
+    trigger_ratio: 0.8            # 达到窗口该比例时请求压缩
+    output_reserve_tokens: 0      # 0 = profile max_tokens + 1024
+    safety_margin_tokens: 8000    # 硬上限下方保留的安全余量
+    tool_output_max_tokens: 0     # 0 = 关闭削减；否则 >= 256
+    tail_budget_tokens: 0         # 0 = (window - output reserve) 的 16%
+    summary_input_ratio: 0.7      # 摘要调用输入 / 摘要模型窗口
+    chunk_input_ratio: 0.6        # 单个分块输入 / 摘要模型窗口
+    max_summary_chunks: 16
+    allow_fallback: true          # 摘要失败时允许确定性兜底
+    summary_profile: ""           # 空 = 使用确定性摘要器
 
   tools:
     approval: ask                 # ask | allow | deny
@@ -216,6 +228,42 @@ Subagent 默认关闭。设置 `agent.subagents.enabled: true` 后，根会话�
 `allowed_tools` 为空时取父会话当前工具表，`allowed_model_profiles` 为空时只允许
 `default_model_profile`。子会话不能再派生，默认不出现在 `session.list` 中
 （需 `include_subagents=true`），并与根会话共用租约。
+
+### 上下文压缩
+
+`agent.context.policy: passthrough`（默认）关闭压缩，`/compact` 会被拒绝。
+`policy: compacting` 时，context builder 会按两个 token 上限检查每次请求：
+
+- `trigger_tokens` 取 `int(window_tokens * trigger_ratio)`、
+  `window_tokens - output_reserve_tokens - safety_margin_tokens` 以及显式
+  `max_tokens`（大于 0 时）中的最小值。
+- `hard_limit_tokens` 取 `window_tokens - output_reserve_tokens` 与显式
+  `max_tokens`（大于 0 时）中的较小值。
+
+模型窗口依次从 `agent.context.window_tokens`、默认 profile 的
+`context_window`、宿主 resolver 解析。窗口未知时，`max_tokens` 是唯一上限；
+`policy: compacting` 要求解析出窗口或 `max_tokens > 0`。窗口已知时，
+`output_reserve_tokens: 0` 会解析为 profile 的 `max_tokens + 1024`。
+`compact_to_tokens` 必须小于触发阈值，`0` 表示取其 70%；
+`max_summary_tokens` 必须至少为 1 且小于压缩目标。
+
+`tool_output_max_tokens` 用于对最大的超预算工具输出执行确定性的头尾裁剪
+（每个周期尝试一次）；`0` 关闭，非零时必须不小于 256。被裁掉的文本会替换为
+标记，原文仍保留在会话历史中。`keep_last_messages` 保护最近的消息尾部；
+`tail_budget_tokens` 是选择压缩范围时偏好的尾部 token 预算（`0` 表示在窗口
+已知时取 `window_tokens - output_reserve_tokens` 的 16%）。
+
+摘要生成默认使用确定性摘要器。把 `summary_profile` 设为 `agent.profiles` 中的
+某个名字后，摘要调用会使用该 profile 的 provider/model，并要求解析出正数窗口
+（`agent.context.window_tokens` 或该摘要 profile 的 `context_window`）；未知
+profile 会作为配置错误拒绝。`summary_input_ratio` 把单次摘要调用的输入限制为
+摘要模型窗口的该比例；需要拆分范围时，`chunk_input_ratio` 限制每个分块的输入
+比例，`max_summary_chunks` 限制最大分块数。`allow_fallback: true`（默认）时，
+主摘要器失败会回退到确定性摘要器；设为 `false` 则直接报告压缩失败。
+
+客户端提供 `/compact`（立即压缩）、`/compactions`（查看压缩历史与摘要）和
+`/compactions undo [request_id]`（删除最新压缩记录）；撤销不会恢复已裁剪的
+工具输出，也不会改写已经生成的回复。
 
 ### 能力插件
 
