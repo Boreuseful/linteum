@@ -3,6 +3,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::{Clear, Widget};
 
 use crate::ui::Theme;
 use crate::ui::widgets::render_lines;
@@ -71,6 +72,9 @@ pub fn compactions_lines(state: &TuiState, theme: &Theme) -> Vec<Line<'static>> 
 }
 
 pub fn render_compactions(area: Rect, buf: &mut Buffer, state: &TuiState, theme: &Theme) {
+    // The overlay is modal: clear the page first so a short list cannot leave
+    // the transcript visible underneath it.
+    Clear.render(area, buf);
     render_lines(area, buf, &compactions_lines(state, theme));
 }
 
@@ -91,6 +95,7 @@ pub fn compaction_undo_lines(state: &TuiState, theme: &Theme) -> Vec<Line<'stati
 }
 
 pub fn render_compaction_undo(area: Rect, buf: &mut Buffer, state: &TuiState, theme: &Theme) {
+    Clear.render(area, buf);
     render_lines(area, buf, &compaction_undo_lines(state, theme));
 }
 
@@ -135,6 +140,7 @@ pub fn compaction_summary_lines(state: &TuiState, theme: &Theme) -> Vec<Line<'st
 }
 
 pub fn render_compaction_summary(area: Rect, buf: &mut Buffer, state: &TuiState, theme: &Theme) {
+    Clear.render(area, buf);
     let Some(summary) = state.compaction.summary.as_ref() else {
         return;
     };
