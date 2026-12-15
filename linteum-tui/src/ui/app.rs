@@ -3,7 +3,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
-use crate::viewmodel::{Effect, Focus, Input, SidebarPanel, TuiState, UiAction, slash};
+use crate::viewmodel::{Effect, Focus, Input, Overlay, SidebarPanel, TuiState, UiAction, slash};
 
 use super::theme::Theme;
 use super::{layout, widgets};
@@ -80,6 +80,20 @@ impl App {
             )
         {
             return Vec::new();
+        }
+        if matches!(
+            action,
+            UiAction::ScrollUp
+                | UiAction::ScrollDown
+                | UiAction::ScrollPageUp
+                | UiAction::ScrollPageDown
+                | UiAction::ScrollTop
+                | UiAction::ScrollBottom
+        ) && matches!(
+            self.state.overlay,
+            Some(Overlay::CompactionSummary) | Some(Overlay::Compactions)
+        ) {
+            return crate::viewmodel::reduce(&mut self.state, Input::Action(action));
         }
         if matches!(
             action,

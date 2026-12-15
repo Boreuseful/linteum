@@ -359,6 +359,13 @@ fn overlay_effects(state: &mut TuiState, key: crossterm::event::KeyEvent) -> Opt
             KeyCode::Esc => reduce(state, Input::Action(UiAction::CloseOverlay)),
             _ => Vec::new(),
         }),
+        Overlay::CompactionUndo => Some(match key.code {
+            KeyCode::Char('y') => reduce(state, Input::Action(UiAction::UndoCompactionConfirm)),
+            KeyCode::Char('n') | KeyCode::Esc => {
+                reduce(state, Input::Action(UiAction::UndoCompactionCancel))
+            }
+            _ => Vec::new(),
+        }),
         Overlay::Approvals => Some(match key.code {
             KeyCode::Char('y') => state
                 .approvals
@@ -467,6 +474,25 @@ fn overlay_effects(state: &mut TuiState, key: crossterm::event::KeyEvent) -> Opt
                 state.palette.insert_char(ch);
                 Vec::new()
             }
+            KeyCode::Esc => reduce(state, Input::Action(UiAction::CloseOverlay)),
+            _ => Vec::new(),
+        }),
+        Overlay::Compactions => Some(match key.code {
+            KeyCode::Up => reduce(state, Input::Action(UiAction::ScrollUp)),
+            KeyCode::Down => reduce(state, Input::Action(UiAction::ScrollDown)),
+            KeyCode::PageUp => reduce(state, Input::Action(UiAction::ScrollPageUp)),
+            KeyCode::PageDown => reduce(state, Input::Action(UiAction::ScrollPageDown)),
+            KeyCode::Enter => reduce(state, Input::Action(UiAction::Send)),
+            KeyCode::Esc => reduce(state, Input::Action(UiAction::CloseOverlay)),
+            _ => Vec::new(),
+        }),
+        Overlay::CompactionSummary => Some(match key.code {
+            KeyCode::Up => reduce(state, Input::Action(UiAction::ScrollUp)),
+            KeyCode::Down => reduce(state, Input::Action(UiAction::ScrollDown)),
+            KeyCode::PageUp => reduce(state, Input::Action(UiAction::ScrollPageUp)),
+            KeyCode::PageDown => reduce(state, Input::Action(UiAction::ScrollPageDown)),
+            KeyCode::Home => reduce(state, Input::Action(UiAction::ScrollTop)),
+            KeyCode::End => reduce(state, Input::Action(UiAction::ScrollBottom)),
             KeyCode::Esc => reduce(state, Input::Action(UiAction::CloseOverlay)),
             _ => Vec::new(),
         }),

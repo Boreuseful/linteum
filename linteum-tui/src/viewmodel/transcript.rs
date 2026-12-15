@@ -174,16 +174,44 @@ pub struct ApprovalCard {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CompactionStatus {
+    #[default]
+    Started,
+    Applied,
+    Failed,
+    Interrupted,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CompactionCard {
     pub seq: u64,
-    pub from_index: u64,
-    pub to_index: u64,
+    pub request_id: String,
+    pub status: CompactionStatus,
+    pub from_index: Option<i64>,
+    pub to_index: Option<i64>,
+    pub message_count: Option<u64>,
+    pub target_tokens: Option<u64>,
+    pub estimated_tokens: Option<u64>,
+    pub range_tokens: Option<u64>,
+    pub checkpoint_tokens: Option<u64>,
+    pub freed_tokens: Option<u64>,
     pub summary: Option<String>,
-    pub summary_ref: Option<String>,
-    pub tokens: Option<u64>,
+    pub summary_artifact: Option<String>,
+    pub summary_truncated: bool,
+    pub summary_tokens: Option<u64>,
+    pub reason: Option<String>,
+    pub stability: Option<String>,
     pub summarizer: Option<String>,
     pub fallback: bool,
+    pub chunks: Option<u64>,
+    pub usage: Option<serde_json::Value>,
+    pub prompt_version: Option<String>,
+    pub checkpoint_version: Option<String>,
+    pub stage: Option<String>,
+    pub code: Option<String>,
+    pub retryable: bool,
+    pub view_changed: bool,
     pub error: Option<ErrorInfo>,
 }
 

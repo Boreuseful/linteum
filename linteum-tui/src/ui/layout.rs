@@ -115,6 +115,7 @@ pub fn banner_text(state: &TuiState) -> Option<String> {
 enum SegmentKind {
     Connection,
     Phase,
+    Compaction,
     Mode,
     Round,
     Model,
@@ -134,6 +135,7 @@ impl SegmentKind {
                 .session
                 .as_ref()
                 .map(|session| format!("phase {}", session.phase)),
+            Self::Compaction => state.compaction.status_text(),
             Self::Mode => state.mode.current.as_ref().map(|mode| {
                 let mut text = format!("mode {}", mode.name);
                 if mode.source != "builtin" {
@@ -207,6 +209,7 @@ pub fn status_bar(state: &TuiState, width: u16) -> String {
     let kinds = [
         SegmentKind::Connection,
         SegmentKind::Phase,
+        SegmentKind::Compaction,
         SegmentKind::Mode,
         SegmentKind::Round,
         SegmentKind::Model,

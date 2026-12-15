@@ -56,6 +56,26 @@ pub fn palette_actions() -> Vec<PaletteAction> {
             label: "Session mode",
         },
         PaletteAction {
+            id: "compact",
+            label: "Compact context",
+        },
+        PaletteAction {
+            id: "compactions",
+            label: "Compaction history",
+        },
+        PaletteAction {
+            id: "undo_compaction",
+            label: "Undo latest compaction",
+        },
+        PaletteAction {
+            id: "compaction_summary",
+            label: "Latest compaction summary",
+        },
+        PaletteAction {
+            id: "dismiss_compaction",
+            label: "Dismiss compaction status",
+        },
+        PaletteAction {
             id: "plugins",
             label: "Plugins",
         },
@@ -142,6 +162,36 @@ pub fn execute(action: PaletteAction, state: &mut TuiState) -> Vec<Effect> {
             Input::Action(UiAction::SidebarShowPanel(SidebarPanel::Background)),
         ),
         "mode" => crate::viewmodel::reduce(state, Input::Action(UiAction::OpenModePicker)),
+        "compact" => crate::viewmodel::reduce(state, Input::Action(UiAction::Compact)),
+        "compactions" => crate::viewmodel::reduce(state, Input::Action(UiAction::OpenCompactions)),
+        "undo_compaction" => {
+            crate::viewmodel::reduce(state, Input::Action(UiAction::UndoCompaction))
+        }
+        "dismiss_compaction" => {
+            crate::viewmodel::reduce(state, Input::Action(UiAction::DismissCompaction))
+        }
+        "compaction_summary" => {
+            let request_id = state
+                .transcript
+                .items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    Item::Compaction(card)
+                        if matches!(
+                            card.status,
+                            crate::viewmodel::CompactionStatus::Applied
+                                | crate::viewmodel::CompactionStatus::Failed
+                        ) =>
+                    {
+                        Some(card.request_id.clone())
+                    }
+                    _ => None,
+                });
+            request_id
+                .map(|id| crate::viewmodel::compaction::open_summary(state, &id))
+                .unwrap_or_default()
+        }
         "plugins" => crate::viewmodel::reduce(state, Input::Action(UiAction::OpenPlugins)),
         "help" => {
             state.overlay = Some(Overlay::Help);
@@ -185,7 +235,6 @@ pub fn execute(action: PaletteAction, state: &mut TuiState) -> Vec<Effect> {
                 .rev()
                 .find_map(|item| match item {
                     Item::Tool(tool) => tool.output_ref.clone(),
-                    Item::Compaction(compaction) => compaction.summary_ref.clone(),
                     _ => None,
                 });
             if let Some(reference) = reference {

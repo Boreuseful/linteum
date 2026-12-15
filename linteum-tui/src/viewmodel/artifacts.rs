@@ -21,6 +21,8 @@ pub struct ArtifactViewerState {
     pub text: String,
     pub eof: bool,
     pub binary: bool,
+    /// Bytes in the last decoded chunk; used to continue a paginated read.
+    pub chunk_bytes: usize,
     pub error: Option<ErrorInfo>,
 }
 
@@ -40,6 +42,7 @@ impl ArtifactViewerState {
             .and_then(Value::as_str)
             .ok_or(ArtifactError::Decode)?;
         let bytes = STANDARD.decode(data).map_err(|_| ArtifactError::Decode)?;
+        self.chunk_bytes = bytes.len();
         if bytes.contains(&0) {
             self.binary = true;
             return Err(ArtifactError::Binary);
