@@ -39,6 +39,7 @@ function activeSession(): ActiveSessionState {
     contextLoading: false,
     contextError: null,
     tasksLoading: false,
+    compactionCommand: null,
   };
 }
 

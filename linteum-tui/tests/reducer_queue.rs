@@ -92,9 +92,7 @@ fn send_while_thinking_still_emits_user_message() {
     assert_eq!(s.queue.entries.len(), 1);
     assert_eq!(s.queue.entries[0].state, QueueEntryState::Sending);
     assert!(s.composer.text.is_empty());
-    assert!(
-        matches!(effects[0], Effect::SendCommand(ref c) if c.name == "user.message")
-    );
+    assert!(matches!(effects[0], Effect::SendCommand(ref c) if c.name == "user.message"));
 }
 
 #[test]

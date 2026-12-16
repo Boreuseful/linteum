@@ -5,8 +5,18 @@ import {
   makeCommand,
   type FrameEnvelope,
 } from "../src/protocol/envelope";
-import { parseContextInfo } from "../src/protocol/commands";
+import {
+  compactArgs,
+  parseCompactResult,
+  parseContextInfo,
+  parseDeleteLastCompactionResult,
+} from "../src/protocol/commands";
+import {
+  FEATURE_CONTEXT_COMPACT,
+  FEATURE_CONTEXT_COMPACT_MANAGE,
+} from "../src/protocol/features";
 import { parseFrame } from "../src/protocol/frames";
+import { upsertCompaction } from "../src/state/transcript";
 
 function frame(
   name: string,
@@ -268,5 +278,141 @@ describe("parseContextInfo", () => {
       has_more: false,
       truncated: false,
     });
+  });
+});
+
+describe("compaction protocol", () => {
+  it("advertises the context compaction features", () => {
+    expect(FEATURE_CONTEXT_COMPACT).toBe("context.compact");
+    expect(FEATURE_CONTEXT_COMPACT_MANAGE).toBe("context.compact.manage");
+  });
+
+  it("parses a session.compact acceptance result", () => {
+    expect(
+      parseCompactResult({
+        session_id: "sess-1",
+        requested: true,
+        stage: "compaction",
+        from_index: 12,
+        to_index: 28,
+        context_tokens: 91234,
+      }),
+    ).toEqual({
+      sessionId: "sess-1",
+      requested: true,
+      stage: "compaction",
+      fromIndex: 12,
+      toIndex: 28,
+      contextTokens: 91234,
+    });
+    expect(parseCompactResult({ requested: true })).toBeNull();
+    expect(compactArgs()).toEqual({});
+  });
+
+  it("parses a compaction.removed frame and the delete_last result", () => {
+    const removed = parseFrame(frame("compaction.removed", {
+      request_id: "req-1", from_index: 12, to_index: 28,
+      reason: "user",
+    }));
+    expect(removed).toMatchObject({
+      kind: "compaction.removed", requestId: "req-1",
+      fromIndex: 12, toIndex: 28, reason: "user",
+    });
+
+    expect(parseDeleteLastCompactionResult({
+      session_id: "sess-1", removed: true, request_id: "req-1",
+      from_index: 12, to_index: 28,
+    })).toEqual({
+      sessionId: "sess-1", removed: true, requestId: "req-1",
+      fromIndex: 12, toIndex: 28,
+    });
+    expect(parseDeleteLastCompactionResult({
+      session_id: "sess-1", removed: false, reason: "not_latest",
+      latest: "req-2",
+    })).toMatchObject({
+      removed: false, reason: "not_latest", latest: "req-2",
+    });
+    expect(parseDeleteLastCompactionResult({ removed: true })).toBeNull();
+  });
+
+  it("parses compaction frames and failure frames", () => {
+    const started = parseFrame(frame("compaction.started", {
+      request_id: "req-1", from_index: 12, to_index: 28,
+      target_tokens: 80000, source_digest: "digest", reason: "pressure",
+      stability: "view",
+    }));
+    expect(started).toMatchObject({
+      kind: "compaction.started", requestId: "req-1",
+      fromIndex: 12, toIndex: 28, reason: "pressure", stability: "view",
+    });
+
+    const applied = parseFrame(frame("compaction.applied", {
+      request_id: "req-1", from_index: 12, to_index: 28,
+      message_count: 16,
+      summary: "## summary", summary_artifact: "art:full",
+      summary_truncated: true, tokens: 4200,
+      range_tokens: 42300, checkpoint_tokens: 4390, freed_tokens: 37910,
+      summarizer: "deterministic", fallback: true, chunks: 2,
+      prompt_version: "compaction.summary.v1",
+      checkpoint_version: "compaction.checkpoint.v1",
+      reason: "overflow",
+      stability: "view", error_info: { code: "E_X", message: "fallback" },
+    }));
+    expect(applied).toMatchObject({
+      kind: "compaction.applied", requestId: "req-1",
+      messageCount: 16, summaryArtifact: "art:full", summaryTruncated: true,
+      summaryTokens: 4200, rangeTokens: 42300, checkpointTokens: 4390,
+      freedTokens: 37910, fallback: true, chunks: 2, reason: "overflow",
+    });
+
+    const failed = parseFrame(frame("compaction.failed", {
+      request_id: "req-1", stage: "summarize", code: "E_X",
+      retryable: false, view_changed: false,
+      error_info: { code: "E_X", message: "bad" },
+    }));
+    expect(failed).toMatchObject({
+      kind: "compaction.failed", requestId: "req-1",
+      stage: "summarize", code: "E_X", retryable: false,
+      viewChanged: false,
+    });
+
+    const reductionStarted = parseFrame(frame("reduction.started", {
+      request_id: "red-1", message_index: 7, tool_call_id: "call-1",
+      reason: "manual", original_tokens: 6000, target_tokens: 2000,
+    }));
+    expect(reductionStarted).toMatchObject({
+      kind: "reduction.started", requestId: "red-1", messageIndex: 7,
+      toolCallId: "call-1", originalTokens: 6000, targetTokens: 2000,
+    });
+
+    const reductionApplied = parseFrame(frame("reduction.applied", {
+      request_id: "red-1", message_index: 7, tool_call_id: "call-1",
+      tokens: 1800, original_tokens: 6000, reducer: "deterministic",
+    }));
+    expect(reductionApplied).toMatchObject({
+      kind: "reduction.applied", requestId: "red-1", tokens: 1800,
+      originalTokens: 6000, reducer: "deterministic",
+    });
+
+    const reduction = parseFrame(frame("reduction.failed", {
+      request_id: "req-2", message_index: 7, tool_call_id: "call-1",
+      stage: "reduce", code: "E_Y", retryable: false, view_changed: false,
+      error_info: { code: "E_Y", message: "trim" },
+    }));
+    expect(reduction).toMatchObject({
+      kind: "reduction.failed", requestId: "req-2",
+      messageIndex: 7, toolCallId: "call-1", stage: "reduce", code: "E_Y",
+    });
+  });
+
+  it("ignores legacy compaction frames", () => {
+    const applied = parseFrame(frame("compaction.applied", {
+      from_index: 1, to_index: 2,
+    }));
+    expect(applied).toMatchObject({ kind: "compaction.applied", fallback: false });
+    if (applied?.kind === "compaction.applied") {
+      expect(applied.requestId).toBeUndefined();
+      expect(upsertCompaction([], applied)).toEqual([]);
+    }
   });
 });

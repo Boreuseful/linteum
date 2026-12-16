@@ -80,6 +80,18 @@ pub const COMMANDS: &[SlashCommand] = &[
         action: UiAction::SidebarRefresh,
     },
     SlashCommand {
+        id: "compact",
+        label: "Compact context",
+        description: "Summarize earlier context",
+        action: UiAction::Compact,
+    },
+    SlashCommand {
+        id: "compactions",
+        label: "Compaction history",
+        description: "Inspect compaction records and summaries",
+        action: UiAction::OpenCompactions,
+    },
+    SlashCommand {
         id: "mode",
         label: "Session mode",
         description: "Switch or inspect the session mode",

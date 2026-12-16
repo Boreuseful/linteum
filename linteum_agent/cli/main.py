@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import getpass
 import json
@@ -414,10 +415,29 @@ class _Renderer:
         self.out = stream or sys.stdout
         self._streamed = False
         self.failed = False
+        #: True between ``compaction.started`` and its terminal; used to explain
+        #: why a message sent now is queued until the compaction finishes.
+        self.compaction_active = False
+        self._artifact_chunks: dict[str, list[bytes]] = {}
+        self._artifact_events: dict[tuple[str, int], asyncio.Event] = {}
 
     def print(self, text: str = "", *, end: str = "\n") -> None:
         self.out.write(text + end)
         self.out.flush()
+
+    # -- artifact reassembly (used by /summary) ----------------------------
+    def begin_artifact(self, ref: str) -> None:
+        self._artifact_chunks[ref] = []
+
+    def artifact_event(self, ref: str, offset: int) -> asyncio.Event:
+        event = asyncio.Event()
+        self._artifact_events[(ref, offset)] = event
+        return event
+
+    def artifact_text(self, ref: str) -> str:
+        return b"".join(self._artifact_chunks.get(ref, ())).decode(
+            "utf-8", "replace",
+        )
 
     def render(self, frame: Frame) -> None:
         name = frame.frame
@@ -471,8 +491,77 @@ class _Renderer:
                 self.print(f"[error] queued message failed: {info.get('code')}: {info.get('message')}")
             else:
                 self.print(f"[notice] {kind}")
+        elif name == "reduction.started":
+            self.compaction_active = True
+            self.print(
+                f"[context] reducing tool output message_index="
+                f"{payload.get('message_index')} "
+                f"({payload.get('original_tokens')} -> "
+                f"{payload.get('target_tokens')} tokens)"
+            )
+        elif name == "reduction.applied":
+            self.print(
+                f"[context] reduced message_index={payload.get('message_index')} "
+                f"tokens {payload.get('original_tokens')} -> {payload.get('tokens')}"
+            )
+        elif name == "reduction.failed":
+            info = payload.get("error_info") or {}
+            self.print(
+                f"[context] reduction failed stage={payload.get('stage')} "
+                f"code={payload.get('code')} {info.get('message') or ''}"
+            )
+        elif name == "compaction.started":
+            self.compaction_active = True
+            self.print(
+                f"[context] compacting messages {payload.get('from_index')}.."
+                f"{payload.get('to_index')} ({payload.get('reason')})"
+            )
         elif name == "compaction.applied":
-            self.print("[context compacted]")
+            self.compaction_active = False
+            summary_tokens = payload.get("tokens")
+            freed = payload.get("freed_tokens")
+            self.print(
+                f"[context] compacted messages {payload.get('from_index')}.."
+                f"{payload.get('to_index')} ({payload.get('reason')}); "
+                f"summary={summary_tokens} tok, freed={freed} tok, "
+                f"fallback={bool(payload.get('fallback', False))}"
+            )
+            preview = (payload.get("summary") or "").strip()
+            if preview:
+                self.print(_brief(preview, 800))
+            if preview or payload.get("summary_artifact"):
+                self.print(
+                    f"[context] full summary: /summary {payload.get('request_id')}"
+                )
+        elif name == "compaction.failed":
+            self.compaction_active = False
+            info = payload.get("error_info") or {}
+            self.print(
+                f"[context] compaction failed stage={payload.get('stage')} "
+                f"code={payload.get('code')} "
+                f"retryable={bool(payload.get('retryable', False))} "
+                f"view_changed={bool(payload.get('view_changed', False))}"
+                + (f" {info.get('message')}" if info.get("message") else "")
+            )
+        elif name == "compaction.removed":
+            self.print(
+                f"[context] compaction removed "
+                f"request_id={payload.get('request_id')} "
+                f"range={payload.get('from_index')}..{payload.get('to_index')}"
+            )
+        elif name == "artifact.chunk":
+            chunk = payload.get("chunk") or payload
+            ref = chunk.get("ref")
+            if isinstance(ref, str):
+                try:
+                    data = base64.b64decode(chunk.get("data") or "")
+                except (ValueError, TypeError):
+                    data = b""
+                self._artifact_chunks.setdefault(ref, []).append(data)
+                offset = int(chunk.get("offset") or 0)
+                event = self._artifact_events.pop((ref, offset), None)
+                if event is not None:
+                    event.set()
         elif name == "mode":
             self.print(
                 f"[mode] {payload.get('name')} [{payload.get('source')}]"
@@ -612,6 +701,11 @@ commands:
   /interrupt [reason]           interrupt the current round
   /resume                       resume a paused session
   /history [limit]              read recent history
+  /compact                      compact the context now
+  /compactions [limit]          list recent compaction records
+  /compactions undo [id]        undo the latest compaction record
+  /summary [request_id]         show a compaction summary
+  /context                      show context policy and compaction state
   /mode                         list available modes
   /mode <name>                  switch the session mode (must be idle)
   /mode status                  show the current mode
@@ -619,6 +713,196 @@ commands:
   /quit                         exit
 anything else is sent as a user message.
 """
+
+
+def _feature_enabled(client: AgentClient, name: str) -> bool:
+    hello = client.hello_info or {}
+    return name in (hello.get("features") or ())
+
+
+async def _read_artifact_text(
+    client: AgentClient, renderer: _Renderer, session_id: str, ref: str,
+) -> Optional[str]:
+    """Read one artifact through chunk frames consumed by the printer task."""
+    renderer.begin_artifact(ref)
+    offset = 0
+    for _ in range(64):
+        event = renderer.artifact_event(ref, offset)
+        result = await client.read_artifact(
+            session_id, ref, offset=offset, limit=1_048_576,
+        )
+        try:
+            await asyncio.wait_for(event.wait(), timeout=10)
+        except asyncio.TimeoutError:
+            return None
+        if result.get("eof"):
+            return renderer.artifact_text(ref)
+        step = int(result.get("chunk_bytes") or 0)
+        if step <= 0:
+            return None
+        offset += step
+    return None
+
+
+async def _show_summary(
+    client: AgentClient, renderer: _Renderer, session_id: str,
+    request_id: Optional[str] = None,
+) -> None:
+    result = await client.compactions(
+        session_id, limit=1, request_id=request_id,
+    )
+    items = result.get("compactions") or []
+    if not items:
+        renderer.print(
+            "[context] no compaction record"
+            + (f" for {request_id}" if request_id else "")
+        )
+        return
+    item = items[0]
+    text: Optional[str] = None
+    if item.get("summary_artifact"):
+        text = await _read_artifact_text(
+            client, renderer, session_id, item["summary_artifact"],
+        )
+        if text is None:
+            renderer.print(
+                "[context] summary artifact could not be read; "
+                "showing the inline preview"
+            )
+    if text is None and item.get("summary"):
+        text = item["summary"]
+        if item.get("summary_truncated"):
+            renderer.print(
+                "[context] summary preview was truncated by the server"
+            )
+    if text is None:
+        renderer.print("[context] no summary available for this record")
+        return
+    renderer.print(text)
+
+
+async def _show_compaction_context(
+    client: AgentClient, renderer: _Renderer, session_id: str,
+) -> None:
+    result = await client.session_context(
+        session_id, include_messages=False,
+    )
+    context = result.get("context") or {}
+    block = context.get("compaction") or {}
+    renderer.print(
+        f"[context] policy={block.get('policy')} "
+        f"enabled={bool(block.get('enabled', False))} "
+        f"estimated_tokens={context.get('estimated_tokens')}"
+    )
+    if block.get("enabled"):
+        renderer.print(
+            f"[context] window={block.get('window_tokens')} "
+            f"trigger={block.get('trigger_tokens')} "
+            f"hard_limit={block.get('hard_limit_tokens')} "
+            f"compact_to={block.get('compact_to_tokens')} "
+            f"keep_last={block.get('keep_last_messages')} "
+            f"tool_output_max={block.get('tool_output_max_tokens')}"
+        )
+        if block.get("summary_profile"):
+            renderer.print(
+                f"[context] summary_profile={block.get('summary_profile')}"
+            )
+    latest = block.get("latest")
+    renderer.print(
+        f"[context] compactions={block.get('count', 0)} "
+        f"reductions={block.get('reductions', 0)} "
+        f"pending={block.get('pending')}"
+    )
+    if latest:
+        renderer.print(
+            f"[context] latest {latest.get('request_id')} "
+            f"messages {latest.get('from_index')}..{latest.get('to_index')} "
+            f"({latest.get('reason')}) freed={latest.get('freed_tokens')}"
+        )
+
+
+async def _show_compactions(
+    client: AgentClient, renderer: _Renderer, session_id: str, limit: int,
+) -> None:
+    result = await client.compactions(session_id, limit=limit)
+    items = result.get("compactions") or []
+    if not items:
+        renderer.print("[context] no compaction records")
+        return
+    for item in items:
+        source = "none"
+        if item.get("summary_artifact"):
+            source = f"artifact {item['summary_artifact']}"
+        elif item.get("summary"):
+            source = "inline"
+        renderer.print(
+            f"{item.get('request_id')} [{item.get('from_index')}.."
+            f"{item.get('to_index')}) {item.get('reason')} "
+            f"messages={item.get('message_count')} "
+            f"freed={item.get('freed_tokens')} summary={source}"
+        )
+    inflight = result.get("inflight") or {}
+    for kind in ("reduction", "compaction"):
+        pending = inflight.get(kind)
+        if pending:
+            renderer.print(
+                f"[context] inflight {kind} {pending.get('request_id')}"
+            )
+
+
+async def _undo_compaction(
+    client: AgentClient, renderer: _Renderer, session_id: str,
+    request_id: Optional[str] = None,
+) -> None:
+    """Send the undo command, confirming first when no id was given.
+
+    An explicit ``request_id`` is treated as confirmation (phase-3 §7.1).  The
+    prompt and the success note both say that tool-output reductions remain in
+    effect: undo only removes the checkpoint summary overlay.
+    """
+    if request_id is None:
+        renderer.print(
+            "Undo the latest compaction? The summary is removed from future "
+            "requests; past replies and trimmed tool output stay as they are. "
+            "[y/N] ",
+            end="",
+        )
+        answer = await asyncio.to_thread(input)
+        if answer.strip().lower() not in ("y", "yes"):
+            renderer.print("[context] compaction undo cancelled")
+            return
+    try:
+        result = await client.delete_last_compaction(
+            session_id, request_id=request_id,
+        )
+    except ClientError as exc:
+        if exc.code == "E_BUSY":
+            renderer.print("[context] session is busy")
+            return
+        raise
+    if result.get("removed"):
+        renderer.print(
+            "[context] compaction removal accepted "
+            f"(request_id={result.get('request_id')})"
+        )
+        renderer.print("[context] tool output reductions remain in effect")
+        return
+    reason = result.get("reason")
+    if reason == "none":
+        renderer.print("[context] no compaction to undo")
+    elif reason == "not_latest":
+        renderer.print(
+            "[context] compaction not latest "
+            f"(latest={result.get('latest') or 'unknown'}); run /compactions"
+        )
+    elif reason == "publish_failed":
+        renderer.print(
+            "[context] compaction removal failed to publish; nothing changed"
+        )
+    else:
+        renderer.print(
+            f"[context] compaction removal rejected: {reason or 'unknown'}"
+        )
 
 
 async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> None:
@@ -666,6 +950,79 @@ async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> No
                 parts = line.split(maxsplit=1)
                 limit = int(parts[1]) if len(parts) > 1 else 30
                 await client.history(session_id, after_seq=0, limit=limit)
+            elif line == "/compact" or line.startswith("/compact "):
+                if line.strip() != "/compact":
+                    renderer.print("usage: /compact")
+                    continue
+                if not _feature_enabled(client, "context.compact"):
+                    renderer.print(
+                        "[context] gateway does not support context compaction"
+                    )
+                    continue
+                result = await client.compact(session_id)
+                if result.get("requested"):
+                    renderer.print(
+                        "[context] compaction accepted "
+                        f"(stage={result.get('stage')}, "
+                        f"request_id={result.get('request_id')}, "
+                        f"context_tokens={result.get('context_tokens')})"
+                    )
+                else:
+                    renderer.print(
+                        "[context] compaction rejected: "
+                        f"{result.get('reason') or 'unknown'}"
+                    )
+            elif line.startswith("/compactions"):
+                parts = line.split()
+                if len(parts) > 1 and parts[1] == "undo":
+                    if len(parts) > 3:
+                        renderer.print("usage: /compactions undo [request_id]")
+                        continue
+                    if (
+                        not _feature_enabled(client, "context.compact")
+                        or not _feature_enabled(client, "context.compact.manage")
+                    ):
+                        renderer.print(
+                            "[context] server does not support compaction undo"
+                        )
+                        continue
+                    if renderer.compaction_active:
+                        renderer.print(
+                            "[context] session is busy; wait for compaction to finish"
+                        )
+                        continue
+                    request_id = parts[2] if len(parts) == 3 else None
+                    await _undo_compaction(
+                        client, renderer, session_id, request_id,
+                    )
+                    continue
+                if not _feature_enabled(client, "context.compact"):
+                    renderer.print(
+                        "[context] gateway does not expose compaction history"
+                    )
+                    continue
+                parts = line.split(maxsplit=1)
+                try:
+                    limit = int(parts[1]) if len(parts) > 1 else 20
+                except ValueError:
+                    renderer.print("usage: /compactions [limit]")
+                    continue
+                await _show_compactions(
+                    client, renderer, session_id, min(max(1, limit), 100),
+                )
+            elif line.startswith("/summary"):
+                if not _feature_enabled(client, "context.compact"):
+                    renderer.print(
+                        "[context] gateway does not expose compaction history"
+                    )
+                    continue
+                parts = line.split(maxsplit=1)
+                request_id = parts[1].strip() if len(parts) > 1 else None
+                await _show_summary(
+                    client, renderer, session_id, request_id or None,
+                )
+            elif line.startswith("/context"):
+                await _show_compaction_context(client, renderer, session_id)
             elif line.startswith("/mode"):
                 parts = line.split()
                 if len(parts) == 1:
@@ -701,6 +1058,10 @@ async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> No
             elif line.startswith("/"):
                 renderer.print("unknown command; /help for the list")
             else:
+                if renderer.compaction_active:
+                    renderer.print(
+                        "[context] message queued until compaction completes"
+                    )
                 await client.send_message(session_id, line)
         except ClientError as exc:
             renderer.print(f"[error] {exc.code}: {exc}")

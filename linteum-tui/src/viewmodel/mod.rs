@@ -4,6 +4,7 @@
 
 pub mod approvals;
 pub mod artifacts;
+pub mod compaction;
 pub mod cursor;
 pub mod edit;
 pub mod modes;
@@ -19,6 +20,10 @@ pub mod transcript;
 
 pub use approvals::{ApprovalDecision, ApprovalState};
 pub use artifacts::{ArtifactError, ArtifactViewerState};
+pub use compaction::{
+    CompactionCommand, CompactionHistory, CompactionPolicy, CompactionRecord, CompactionState,
+    CompactionSummary,
+};
 pub use cursor::SessionCursor;
 pub use modes::{CurrentMode, ModeOption, ModePickerState, ModeState, ModeSwitchResult};
 pub use plugins::{
@@ -37,8 +42,8 @@ pub use subagents::{
     ContextMessage, SubagentContextView, SubagentStatus, SubagentView, SubagentsState,
 };
 pub use transcript::{
-    ApprovalCard, AssistantItem, CompactionCard, ErrorCard, GapMarker, Item, ScrollState, ToolCard,
-    ToolState, Transcript, UserItem,
+    ApprovalCard, AssistantItem, CompactionCard, CompactionStatus, ErrorCard, GapMarker, Item,
+    ScrollState, ToolCard, ToolState, Transcript, UserItem,
 };
 
 use std::time::Duration;
@@ -91,6 +96,12 @@ pub enum UiAction {
     OpenPalette,
     OpenHelp,
     OpenModePicker,
+    Compact,
+    OpenCompactions,
+    UndoCompaction,
+    UndoCompactionConfirm,
+    UndoCompactionCancel,
+    DismissCompaction,
     ModeSelectNext,
     ModeSelectPrevious,
     ModeSelect,
@@ -198,6 +209,9 @@ pub fn reduce(state: &mut TuiState, input: Input) -> Vec<Effect> {
     match input {
         Input::Frame(frame) => {
             if frame.frame == "artifact.chunk" {
+                if let Some(effects) = compaction::apply_artifact_chunk(state, &frame.payload) {
+                    return effects;
+                }
                 if let Some(artifact) = state.artifact.as_mut() {
                     let _ = artifact.apply_chunk(&frame.payload);
                 }
@@ -256,7 +270,9 @@ pub fn reduce(state: &mut TuiState, input: Input) -> Vec<Effect> {
             total_lines,
             viewport,
         } => {
-            state.transcript.scroll.apply(action, total_lines, viewport);
+            if !compaction::apply_summary_scroll(state, action, total_lines, viewport) {
+                state.transcript.scroll.apply(action, total_lines, viewport);
+            }
             Vec::new()
         }
         Input::WorkspaceDir {
@@ -267,7 +283,11 @@ pub fn reduce(state: &mut TuiState, input: Input) -> Vec<Effect> {
             state.sidebar.apply_dir(&path, entries, error);
             Vec::new()
         }
-        Input::Resize { .. } | Input::Tick(_) => Vec::new(),
+        Input::Tick(now) => {
+            compaction::tick(state, now);
+            Vec::new()
+        }
+        Input::Resize { .. } => Vec::new(),
     }
 }
 
@@ -316,6 +336,19 @@ fn reduce_action(state: &mut TuiState, action: UiAction) -> Vec<Effect> {
             Vec::new()
         }
         UiAction::OpenModePicker => modes::open_picker(state),
+        UiAction::Compact => compaction::compact(state),
+        UiAction::OpenCompactions => compaction::open_history(state),
+        UiAction::UndoCompaction => compaction::begin_undo(state, None),
+        UiAction::UndoCompactionConfirm => compaction::confirm_undo(state),
+        UiAction::UndoCompactionCancel => {
+            compaction::cancel_undo(state);
+            Vec::new()
+        }
+        UiAction::DismissCompaction => {
+            state.compaction.command = None;
+            state.compaction.started_at = None;
+            Vec::new()
+        }
         UiAction::ModeSelectNext => {
             modes::move_selection(state, 1);
             Vec::new()
@@ -387,6 +420,20 @@ fn reduce_action(state: &mut TuiState, action: UiAction) -> Vec<Effect> {
         UiAction::SidebarCollapseFolder => collapse_selected_folder(state),
         UiAction::SidebarExpandFolder => expand_selected_folder(state),
         UiAction::CloseOverlay => {
+            if state.overlay.is_none()
+                && matches!(
+                    state.compaction.command,
+                    Some(
+                        compaction::CompactionCommand::Rejected { .. }
+                            | compaction::CompactionCommand::NotStarted { .. }
+                    )
+                )
+            {
+                // Esc clears a stale/rejected banner so /compact can retry.
+                state.compaction.command = None;
+                state.compaction.started_at = None;
+                return Vec::new();
+            }
             if state.overlay == Some(Overlay::Approvals) {
                 state.approvals.open = None;
             }
@@ -436,14 +483,21 @@ fn reduce_action(state: &mut TuiState, action: UiAction) -> Vec<Effect> {
         UiAction::ScrollUp
         | UiAction::ScrollDown
         | UiAction::ScrollPageUp
-        | UiAction::ScrollPageDown => Vec::new(),
+        | UiAction::ScrollPageDown => {
+            compaction::scroll(state, action);
+            Vec::new()
+        }
         UiAction::ScrollTop => {
-            state.transcript.scroll.offset = 0;
-            state.transcript.scroll.stick_to_bottom = false;
+            if !compaction::scroll(state, action) {
+                state.transcript.scroll.offset = 0;
+                state.transcript.scroll.stick_to_bottom = false;
+            }
             Vec::new()
         }
         UiAction::ScrollBottom => {
-            state.transcript.scroll.stick_to_bottom = true;
+            if !compaction::scroll(state, action) {
+                state.transcript.scroll.stick_to_bottom = true;
+            }
             Vec::new()
         }
         UiAction::OpenSelectedSession => open_selected_session(state),
@@ -558,6 +612,7 @@ fn open_selected_session(state: &mut TuiState) -> Vec<Effect> {
     state.subagents = Default::default();
     state.queue = Default::default();
     state.approvals = Default::default();
+    state.compaction = Default::default();
     state.slash = Default::default();
     state.sidebar = Default::default();
     state.focus = Focus::Composer;
@@ -650,6 +705,9 @@ fn reduce_command_result(state: &mut TuiState, result: &CommandResult) -> Vec<Ef
     let mut effects = Vec::new();
     let mut mode_effects = Vec::new();
     let mut plugin_effects = Vec::new();
+    compaction::apply_compact_result(state, result);
+    compaction::apply_compactions_result(state, result);
+    effects.extend(compaction::apply_remove_result(state, result));
     if result.ok {
         // Gateways that stamp `name` route by command name (D5); the shape
         // checks below stay as the fallback for old gateways that omit it.
@@ -682,10 +740,15 @@ fn reduce_command_result(state: &mut TuiState, result: &CommandResult) -> Vec<Ef
         }
         if let Some(context) = result.result.get("context") {
             effects.extend(state.subagents.apply_context_result(context));
+            let parent = state.session.as_ref().map(|session| session.id.as_str());
+            if context.get("session_id").and_then(Value::as_str) == parent {
+                compaction::apply_policy(state, context);
+            }
         }
         if result.result.get("subscribed").and_then(Value::as_bool) == Some(true) {
             state.connection = ConnectionState::Live;
             plugin_effects.extend(plugins::on_live(state));
+            effects.extend(compaction::request_policy(state));
         }
         if result.result.get("sessions").is_some() {
             state.picker.apply_list(result);
@@ -708,6 +771,7 @@ fn reduce_command_result(state: &mut TuiState, result: &CommandResult) -> Vec<Ef
             });
             state.overlay = None;
             effects.extend(subscribe_effect(state, 0));
+            effects.extend(compaction::request_policy(state));
         }
         if let Some(warnings) = result.result.get("warnings").and_then(Value::as_array) {
             for warning in warnings.iter().filter_map(Value::as_str) {
@@ -800,6 +864,12 @@ fn send_action(state: &mut TuiState) -> Vec<Effect> {
     if state.overlay == Some(Overlay::Approvals) {
         return Vec::new();
     }
+    if state.overlay == Some(Overlay::Compactions) {
+        return compaction::open_selected(state);
+    }
+    if state.overlay == Some(Overlay::CompactionSummary) {
+        return Vec::new();
+    }
     if matches!(
         state.connection,
         ConnectionState::Offline | ConnectionState::ReadOnly | ConnectionState::Fatal
@@ -813,6 +883,11 @@ fn send_action(state: &mut TuiState) -> Vec<Effect> {
         return Vec::new();
     }
     state.suppressed_cancel = false;
+    if state.compaction.active() {
+        state
+            .activity
+            .push("context", "message queued until compaction completes");
+    }
     let client_message_id = queue::new_client_message_id();
     state.queue.enqueue(text.clone(), client_message_id.clone());
     state.composer.text.clear();
@@ -1046,6 +1121,9 @@ fn execute_slash_command(state: &mut TuiState) -> Vec<Effect> {
     if let Some(effects) = modes::execute_slash(state) {
         return effects;
     }
+    if let Some(effects) = compaction::execute_slash(state) {
+        return effects;
+    }
     let Some(command) = slash::selected(&state.composer.text, state.slash.selected) else {
         let input = state.composer.text.clone();
         state.composer.text.clear();
@@ -1113,6 +1191,7 @@ fn apply_connection(state: &mut TuiState, event: ConnectionEvent) {
             clear_fatal_overlay(state);
             state.connection = ConnectionState::Live;
             state.features = features;
+            state.compaction.command = None;
             state.gateway_instance = instance_id;
             if state.gateway_mode == GatewayMode::Spawn {
                 plugins::on_restart_succeeded(state);
@@ -1125,6 +1204,7 @@ fn apply_connection(state: &mut TuiState, event: ConnectionEvent) {
             clear_fatal_overlay(state);
             let previous = state.gateway_instance.take();
             state.features = features;
+            state.compaction.command = None;
             state.gateway_instance = instance_id;
             state.plugins.stale = true;
             if state.gateway_instance.is_some() && state.gateway_instance != previous {

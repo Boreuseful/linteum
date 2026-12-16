@@ -9,6 +9,10 @@ export const DEFAULT_GATEWAY_URL =
 
 export const COMMAND_TIMEOUT_MS = 30_000;
 export const HELLO_TIMEOUT_MS = 10_000;
+/** Manual compaction accepted but no frame arrived; never leave the banner stuck. */
+export const COMPACTION_ACCEPTED_TIMEOUT_MS = 30_000;
+/** How long a rejected compaction banner stays before auto-dismissing. */
+export const COMPACTION_REJECTED_DISMISS_MS = 8_000;
 /** Replay of a long WAL can legitimately outlive the normal command timeout. */
 export const SUBSCRIBE_TIMEOUT_MS = 120_000;
 export const RECONNECT_BASE_MS = 500;

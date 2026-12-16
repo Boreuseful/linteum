@@ -111,6 +111,13 @@ KNOWN_TYPES: frozenset = frozenset(
         "context.assembled",
         "context.compaction.requested",
         "context.compaction.applied",
+        "context.compaction.failed",
+        # Phase 3: undo the latest checkpoint record (reductions stay applied).
+        "context.compaction.removed",
+        # Deterministic, persistent tool-output reduction (compaction design §3.2)
+        "context.reduction.requested",
+        "context.reduction.applied",
+        "context.reduction.failed",
         "retrieval.requested",
         "retrieval.completed",
         "memory.write.applied",

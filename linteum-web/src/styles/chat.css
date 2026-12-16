@@ -544,3 +544,162 @@
   color: var(--text-muted);
   font-size: var(--text-xs);
 }
+
+.compaction-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.compaction-banner.is-error {
+  border-bottom-color: var(--danger);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.compaction-spinner {
+  animation: spin 1s linear infinite;
+  flex: none;
+}
+
+.compaction-warning {
+  color: var(--warning);
+  flex: none;
+}
+
+.compaction-banner-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.compaction-banner-hide {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  opacity: 0.75;
+  flex: none;
+}
+
+.compaction-banner-hide:hover {
+  opacity: 1;
+}
+
+.compaction-card.is-started {
+  border-style: dashed;
+}
+
+.compaction-card.is-applied {
+  border-style: solid;
+  border-color: var(--border-subtle);
+}
+
+.compaction-card.is-failed {
+  border-style: solid;
+  border-color: var(--danger);
+}
+
+.compaction-card.is-interrupted {
+  border-style: dotted;
+  opacity: 0.9;
+}
+
+.compaction-body {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.compaction-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+.compaction-success {
+  color: var(--success);
+  flex: none;
+  margin-top: 2px;
+}
+
+.compaction-muted {
+  color: var(--text-muted);
+  flex: none;
+  margin-top: 2px;
+}
+
+.compaction-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin: 0;
+}
+
+.compaction-stat {
+  min-width: 0;
+}
+
+.compaction-stat dt {
+  color: var(--text-muted);
+  font-size: var(--text-xs);
+}
+
+.compaction-stat dd {
+  margin: 0;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.compaction-summary-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
+.compaction-error-text {
+  color: var(--danger);
+  overflow-wrap: anywhere;
+}
+
+.compaction-actions {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+
+@media (max-width: 720px) {
+  .compaction-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.compaction-summary-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+  margin-bottom: var(--space-3);
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.compaction-summary-body {
+  max-height: 60vh;
+  overflow: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--surface-sunken);
+}

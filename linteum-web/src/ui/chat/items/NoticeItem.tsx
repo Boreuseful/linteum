@@ -56,6 +56,18 @@ export function noticeText(
       return s.noticeMemoryDeleted;
     case "session.erased":
       return s.noticeSessionErased;
+    case "compaction_reduction_failed": {
+      const parts = [text(payload.stage), text(payload.code)].filter(
+        (part): part is string => Boolean(part),
+      );
+      return `${s.compactionNoticeReductionFailed}${
+        parts.length > 0 ? ` (${parts.join(" / ")})` : ""
+      }`;
+    }
+    case "compaction_reduction_started":
+      return s.compactionNoticeReductionStarted;
+    case "compaction_reduction_applied":
+      return s.compactionNoticeReductionApplied;
     default:
       return kind || s.noticeUnknown;
   }

@@ -13,9 +13,11 @@ import {
   SUBSCRIBE_TIMEOUT_MS,
 } from "../config";
 import {
+  parseCompactResult,
   parseConfigGetResult,
   parseConfigSetResult,
   parseContextInfo,
+  parseDeleteLastCompactionResult,
   parseModeInfo,
   parsePluginChanges,
   parsePluginSummary,
@@ -364,6 +366,43 @@ export class GatewayController {
         }
         break;
       }
+      case "session.compact": {
+        const result = parseCompactResult(payload);
+        if (!result) {
+          store.dispatch({
+            type: "gateway/commandFailed",
+            name,
+            error: localError(
+              "E_PROTOCOL",
+              "session.compact returned no session_id",
+            ),
+            sessionId,
+          });
+          break;
+        }
+        store.dispatch({ type: "session/compactResult", result });
+        break;
+      }
+      case "session.compaction.delete_last": {
+        const result = parseDeleteLastCompactionResult(payload);
+        if (!result) {
+          store.dispatch({
+            type: "gateway/commandFailed",
+            name,
+            error: localError(
+              "E_PROTOCOL",
+              "session.compaction.delete_last returned no session_id",
+            ),
+            sessionId,
+          });
+          break;
+        }
+        store.dispatch({
+          type: "session/deleteLastCompactionResult",
+          result,
+        });
+        break;
+      }
       case "session.tasks": {
         const tasks = asArray(payload.tasks).map((entry) =>
           parseBackgroundTask(asRecord(entry)),
@@ -521,6 +560,10 @@ export class GatewayController {
 
   interrupt(): void {
     store.dispatch({ type: "intent/interrupt" });
+  }
+
+  compact(): void {
+    store.dispatch({ type: "intent/compact" });
   }
 
   decideApproval(callId: string, decision: "grant" | "deny", reason?: string): void {

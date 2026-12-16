@@ -4,6 +4,7 @@ import { useStrings } from "../../hooks/useStrings";
 import { useAppState } from "../../hooks/useStore";
 import { controller } from "../../transport/controller";
 import { EmptyState } from "../common/EmptyState";
+import { CompactionStatusBanner } from "./CompactionStatusBanner";
 import { evaluateScroll } from "./scroll";
 import { TranscriptItemView } from "./TranscriptItemView";
 
@@ -84,6 +85,9 @@ export function ChatView() {
             {strings.chat.resume}
           </button>
         </div>
+      ) : null}
+      {active.compactionCommand ? (
+        <CompactionStatusBanner state={active.compactionCommand} />
       ) : null}
       <div className="transcript-scroll" ref={scrollRef} onScroll={onScroll}>
         <div className="transcript-inner">

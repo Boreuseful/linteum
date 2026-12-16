@@ -80,6 +80,8 @@ class LLMConfig:
 
     temperature: Optional[float] = 0.7
     max_tokens: int = 4096
+    #: Provider-declared context window; ``0`` = unknown (spec §5.2).
+    context_window: int = 0
     top_p: Optional[float] = None
     reasoning_effort: Optional[str] = None
     thinking: Optional[bool] = None

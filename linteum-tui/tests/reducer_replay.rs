@@ -160,10 +160,10 @@ fn bye_session_deleted_returns_to_picker() {
 fn offloaded_replay_sets_degraded_marker() {
     let mut s = state();
     let mut f = frame(
-        "compaction.applied",
+        "tool.result",
         11,
         serde_json::json!({
-            "from_index": 1, "to_index": 2, "summary": "preview",
+            "call_id": "c1", "ok": true, "output": "preview",
             "_offloaded": true, "artifact": "art:abc"
         }),
     );

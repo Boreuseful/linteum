@@ -3,6 +3,8 @@ import { ApprovalDialog } from "../overlays/ApprovalDialog";
 import { ArtifactViewer } from "../overlays/ArtifactViewer";
 import { ChildContextDialog } from "../overlays/ChildContextDialog";
 import { CommandPalette } from "../overlays/CommandPalette";
+import { CompactionSummaryDialog } from "../overlays/CompactionSummaryDialog";
+import { CompactionUndoDialog } from "../overlays/CompactionUndoDialog";
 import { HelpOverlay } from "../overlays/HelpOverlay";
 import { ModePicker } from "../overlays/ModePicker";
 import { ModelPicker } from "../overlays/ModelPicker";
@@ -50,6 +52,14 @@ export function OverlayHost() {
     case "artifact":
       return (
         <ArtifactViewer artifactRef={overlay.ref} title={overlay.title} onClose={close} />
+      );
+    case "compaction-summary":
+      return (
+        <CompactionSummaryDialog itemId={overlay.itemId} onClose={close} />
+      );
+    case "compaction-undo":
+      return (
+        <CompactionUndoDialog requestId={overlay.requestId} onClose={close} />
       );
     default:
       return null;

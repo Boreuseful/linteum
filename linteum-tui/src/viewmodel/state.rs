@@ -13,6 +13,7 @@ use crate::protocol::{ErrorInfo, Frame};
 
 use super::approvals::ApprovalState;
 use super::artifacts::ArtifactViewerState;
+use super::compaction::CompactionState;
 use super::cursor::SessionCursor;
 use super::edit;
 use super::modes::ModeState;
@@ -23,8 +24,8 @@ use super::sidebar::SidebarState;
 use super::slash::SlashState;
 use super::subagents::SubagentsState;
 use super::transcript::{
-    ApprovalCard, AssistantItem, CompactionCard, ErrorCard, GapMarker, Item, ToolCard, ToolState,
-    Transcript, UserItem,
+    ApprovalCard, AssistantItem, ErrorCard, GapMarker, Item, ToolCard, ToolState, Transcript,
+    UserItem,
 };
 
 /// The state of the transport/subscription.
@@ -181,6 +182,9 @@ pub enum Overlay {
     Palette,
     Mode,
     Plugins,
+    Compactions,
+    CompactionSummary,
+    CompactionUndo,
     Fatal,
 }
 
@@ -307,6 +311,7 @@ pub struct TuiState {
     pub subagents: SubagentsState,
     pub mode: ModeState,
     pub plugins: PluginsState,
+    pub compaction: CompactionState,
     pub features: Vec<String>,
     /// Last `instance_id` reported by the gateway's `hello`; a change across
     /// reconnects means the gateway restarted.
@@ -410,12 +415,21 @@ impl TuiState {
             }
             "approval.resolved" => apply_approval_resolved(self, frame),
             "phase.changed" => {
-                if !replay && let Some(to) = str_field(&frame.payload, "to") {
-                    ensure_session(self, frame.session_id.as_deref()).phase = to.to_owned();
+                if let Some(to) = str_field(&frame.payload, "to") {
+                    if !replay {
+                        ensure_session(self, frame.session_id.as_deref()).phase = to.to_owned();
+                    }
+                    if to == "idle" {
+                        super::compaction::mark_started_interrupted(self);
+                    }
                 }
             }
             "agent.completed" => apply_agent_completed(self, frame, replay),
-            "compaction.started" | "compaction.applied" => apply_compaction(self, frame),
+            "compaction.started" | "compaction.applied" | "compaction.failed"
+            | "compaction.removed" | "reduction.started" | "reduction.applied"
+            | "reduction.failed" => {
+                super::compaction::apply_frame(self, frame);
+            }
             "notice" => {
                 if frame.payload.get("kind").and_then(Value::as_str) == Some("subagent_cancel") {
                     self.subagents.apply_cancel(&frame.payload);
@@ -879,10 +893,10 @@ fn apply_background_terminal(state: &mut TuiState, frame: &Frame) {
         if let Some(started) = f64_field(payload, "started_at") {
             card.background_started_at = Some(started);
         }
-        card.background_finished_at = f64_field(payload, "finished_at")
-            .or(card.background_started_at.zip(card.background_duration_ms).map(
-                |(started, duration)| started + duration as f64 / 1000.0,
-            ));
+        card.background_finished_at = f64_field(payload, "finished_at").or(card
+            .background_started_at
+            .zip(card.background_duration_ms)
+            .map(|(started, duration)| started + duration as f64 / 1000.0));
         card.state = state_for_status;
         if output.is_some() {
             card.output = output;
@@ -989,24 +1003,6 @@ fn apply_agent_completed(state: &mut TuiState, frame: &Frame, replay: bool) {
     }
 }
 
-fn apply_compaction(state: &mut TuiState, frame: &Frame) {
-    let fresh = parse_compaction(frame);
-    let mut found = false;
-    for item in state.transcript.items.iter_mut() {
-        if let Item::Compaction(card) = item
-            && card.from_index == fresh.from_index
-            && card.to_index == fresh.to_index
-        {
-            *card = fresh.clone();
-            found = true;
-            break;
-        }
-    }
-    if !found {
-        state.transcript.items.push(Item::Compaction(fresh));
-    }
-}
-
 fn apply_bye(state: &mut TuiState, frame: &Frame) {
     match str_field(&frame.payload, "reason") {
         Some("session deleted") => reset_after_session_loss(state, "session deleted"),
@@ -1027,6 +1023,7 @@ fn apply_bye(state: &mut TuiState, frame: &Frame) {
 pub(crate) fn reset_after_session_loss(state: &mut TuiState, reason: &str) {
     state.session = None;
     state.transcript = Transcript::default();
+    state.compaction = super::compaction::CompactionState::default();
     state.subagents = SubagentsState::default();
     state.queue = QueueState::default();
     state.approvals = ApprovalState::default();
@@ -1154,23 +1151,6 @@ fn parse_approval(payload: &Value) -> ApprovalCard {
         expires_at: f64_field(payload, "expires_at"),
         decision: None,
         reason: None,
-    }
-}
-
-fn parse_compaction(frame: &Frame) -> CompactionCard {
-    let payload = &frame.payload;
-    CompactionCard {
-        seq: frame.seq.unwrap_or(0),
-        from_index: u64_field(payload, "from_index").unwrap_or(0),
-        to_index: u64_field(payload, "to_index").unwrap_or(0),
-        summary: str_field(payload, "summary").map(str::to_owned),
-        summary_ref: str_field(payload, "summary_ref").map(str::to_owned),
-        tokens: u64_field(payload, "tokens"),
-        summarizer: str_field(payload, "summarizer").map(str::to_owned),
-        fallback: bool_field(payload, "fallback").unwrap_or(false),
-        error: payload
-            .get("error_info")
-            .and_then(|value| serde_json::from_value(value.clone()).ok()),
     }
 }
 

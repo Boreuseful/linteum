@@ -25,6 +25,7 @@ import type { Locale, Strings } from "../../strings";
 import { controller } from "../../transport/controller";
 import { PanelEmpty, PanelLoading } from "../common/EmptyState";
 import { ConfigSyncBanner } from "./ConfigSyncBanner";
+import { ContextPolicyNotice } from "./ContextPolicyNotice";
 import { SchemaSectionForm } from "./SchemaSectionForm";
 import { buildConfigSections, fieldMatches } from "./sections";
 
@@ -208,6 +209,8 @@ export function ConfigSettingsSection({
           </p>
 
           <ConfigSyncBanner sections={[section.key]} />
+
+          <ContextPolicyNotice sectionKey={section.key} />
 
           {configuration.conflict ? (
             <div className="config-error-banner">

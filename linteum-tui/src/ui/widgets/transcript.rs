@@ -42,7 +42,10 @@ pub fn transcript_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line
                 format!("approval {} · {}", approval.name, approval.call_id),
                 theme.warning,
             ))),
-            Item::Compaction(compaction) => lines.extend(compaction_card_lines(compaction, theme)),
+            Item::Compaction(compaction) => {
+                lines.extend(compaction_card_lines(compaction, theme));
+                lines.push(Line::from(""));
+            }
             Item::Error(error) => lines.extend(error_card_lines(error, theme)),
             Item::Gap(gap) => lines.push(Line::from(Span::styled(
                 format!("History gap: frames {}–{}", gap.from_seq, gap.to_seq),

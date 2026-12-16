@@ -7,11 +7,13 @@ runtime. Change the library only.
 
 - `linteum_agent/bus/` — Event envelope, RCU router, per-origin WFQ, WAL,
   artifacts, backpressure/coalescing, namespace guards, metrics.
-- `linteum_agent/runtime/agent.py` — pure Agent reducer.
+- `linteum_agent/runtime/agent/` — pure Agent reducer (public path
+  `runtime.agent`; implementation in `agent/reducer.py`).
 - `linteum_agent/runtime/background/` — `BackgroundTaskManager`: async ReAct
   `start`/`stop`/`list_tasks` lifecycle, approval handshake, recovery.
 - `linteum_agent/runtime/state/` — AgentState, phase machine, checkpoints.
-- `linteum_agent/runtime/context.py` — derived ContextPlan + deterministic digest.
+- `linteum_agent/runtime/context/` — derived ContextPlan, policy/selection,
+  checkpoint frames, message/range helpers and compaction-history support.
 - `linteum_agent/runtime/compaction.py` — deterministic context summary effect.
 - `linteum_agent/storage/` — SQLite WAL/checkpoints, file artifacts, session history/context reads.
 - `linteum_agent/runtime/tools/` — ToolSpec / Registry / Runtime / Sandbox / approval.
@@ -114,6 +116,71 @@ change requires breaking one, stop and redesign the change.
   provider, and a half-recorded spawn is paired as interrupted. The configured
   `agent.subagents.tool_name` is reserved at assembly and is never registered
   in a child's tool table (`max_depth=1`).
+- Context compaction: unsupported compaction state is rejected, never migrated
+  or silently degraded. A checkpoint with `schema=1` or no `schema` raises
+  `LegacyCompactionStateError`; a WAL with unsupported compaction events fails
+  `assert_supported_compaction_history`; both map to
+  `E_CONTEXT_COMPACTION_LEGACY_STATE`. Only the current `schema=2` record is
+  supported. Unsupported events produce no projector frames.
+  `STATE_SCHEMA_VERSION` is 3 and `from_dict` accepts envelopes 2/3/missing;
+  the compaction-record `schema==2` gate is separate from the envelope. Gateway
+  replay hydrates oversized payloads by default. `session.delete` takes the
+  lease but never restores the Agent, so an unsupported session stays
+  deletable.
+- Context compaction API (`context.compact`): `session.compact` returns
+  `request_id`/`stage`/`context_tokens`; a manual reduction that ends with no
+  safe range publishes `context.compaction.failed{stage:"select",
+  code:"E_CONTEXT_COMPACTION_NO_RANGE"}` correlated to the reduction id. Manual
+  terminals flush `step_inbox` and, when it was non-empty, publish exactly one
+  `llm.request` continuation. `session.compactions` (limit<=100) and the
+  read-only `session.context.compaction` block are history/read surfaces only.
+  Reduction progress is projected as `reduction.started`/`reduction.applied`
+  (plus the existing `reduction.failed`); no new WAL events. Large summaries
+  keep the full text inline in the event/state record and add a
+  `text/markdown` `summary_artifact` only for transport (state records never
+  store the artifact ref); `session.compactions` list/detail reads return a
+  4 KiB preview plus the artifact when the body exceeds that preview.
+- Compaction management API (`context.compact.manage`, phase 3):
+  `session.compaction.delete_last` removes only the latest
+  `state.compactions` record and publishes `context.compaction.removed`
+  (`payload.request_id/from_index/to_index/reason="user"`). It never rolls
+  back `state.reductions`, never edits `state.messages`, and never changes
+  `phase`; the client-visible view is "reduced, pre-compaction". The Agent
+  deletes inside `_reducer_lock`, publishes, and only then ticks; a `BusError`
+  or `None` from `publish` restores the record (`publish_failed`), and
+  `CancelledError` restores it and re-raises. The live handler is an
+  idempotent confirmation: if the whole `state.compactions` list lacks the
+  `request_id` and `compaction_terminals` has it, observe and ignore; if the
+  record exists but is not the last one (or the range differs), report a
+  divergence and never pop. `compaction_terminals[request_id]` stays
+  `"applied"` so a late/replayed `context.compaction.applied` cannot recreate
+  the record. The projector emits `compaction.removed` without changing phase;
+  CLI/Web/TUI gate the entry on feature + root + idle + latest applied and
+  must state that trimmed tool output stays trimmed. Web/TUI keep a transient
+  removed-id set so replayed or late start/applied frames do not resurrect a
+  card; `session.compactions` remains the authoritative read after a
+  `not_latest`/`none` result.
+  `agent.context.summary_profile` builds an
+  `LLMSummarizer` through the router without publishing `llm.request`;
+  deterministic fallback stays the default. The compactor declares its own
+  600 s budget for `context.compaction.requested` (the generic bus watchdog is
+  5 s); if that budget still fires, it publishes a correlated
+  `context.compaction.failed{code:"E_TIMEOUT"}` from the cancelled handler so
+  `pending_compaction` is cleared. Without both, an LLM-backed summary is
+  dead-lettered mid-call and the session stays stuck "compacting". A user
+  interrupt during a context-prepare transaction must not set
+  `interrupt_pending`: the compaction/reduction has no Agent-owned
+  `llm.request` completion to clear it, and `_manual_ready` would then reject
+  every later `/compact` as busy. `on_interrupt` sets the flag only for a real
+  LLM request and clears it when cancelling a prepare transaction;
+  `_close_half_round` clears a stale IDLE flag on restore (no provider stream
+  survives a restart to deliver the late completion).
+- `OpenAIAdapter.astream` (and every subclass, including the DeepSeek adapter)
+  forces `stream=True` on the wire even when `LlmRequest.stream` is false:
+  `BaseAdapter.acomplete` is implemented as "a stream of one". A non-streaming
+  request sent with `stream=False` makes the SDK return a bare
+  `ChatCompletion`, and the accumulator's `async for` raises `TypeError`. The
+  P2 `LLMSummarizer` is the non-streaming caller.
 - `bus.publish` marks the event deduped and assigns `seq` before the WAL append
   (`bus/bus.py`). A WAL failure can drop a retry or leave a `seq` gap. On a
   reopened store the bus seeds `seq`/dedup from the WAL before the first publish.

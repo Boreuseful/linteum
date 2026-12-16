@@ -22,10 +22,19 @@ type ToolFrame = Extract<
 >;
 type NoticeFrame = Extract<ViewFrame, { kind: "notice" }>;
 type ErrorFrame = Extract<ViewFrame, { kind: "error" }>;
+type ReductionStartedFrame = Extract<ViewFrame, { kind: "reduction.started" }>;
+type ReductionAppliedFrame = Extract<ViewFrame, { kind: "reduction.applied" }>;
 type CompactionFrame = Extract<
   ViewFrame,
-  { kind: "compaction.started" | "compaction.applied" }
+  {
+    kind:
+      | "compaction.started"
+      | "compaction.applied"
+      | "compaction.failed";
+  }
 >;
+type ReductionFailedFrame = Extract<ViewFrame, { kind: "reduction.failed" }>;
+type CompletedFrame = Extract<ViewFrame, { kind: "agent.completed" }>;
 
 function base(frame: ViewFrame, id: string): ItemBase {
   return { id, seq: frame.seq, ordinal: frame.ordinal, createdAt: 0 };
@@ -293,50 +302,290 @@ export function upsertSubagentItem(
   return cap([...items, item]);
 }
 
+function newCompactionItem(
+  frame: CompactionFrame,
+  id: string,
+  requestId: string,
+): CompactionItem {
+  const common = {
+    ...base(frame, id),
+    kind: "compaction" as const,
+    requestId,
+    fromIndex: frame.fromIndex,
+    toIndex: frame.toIndex,
+    messageCount: frame.messageCount,
+    reason: frame.reason,
+    stability: frame.stability,
+  };
+  if (frame.kind === "compaction.started") {
+    return {
+      ...common,
+      status: "started",
+      targetTokens: frame.targetTokens,
+      rangeTokens: frame.rangeTokens,
+      estimatedTokens: frame.estimatedTokens,
+      sourceDigest: frame.sourceDigest,
+    };
+  }
+  if (frame.kind === "compaction.applied") {
+    return {
+      ...common,
+      status: "applied",
+      summary: frame.summary,
+      summaryArtifact: frame.summaryArtifact,
+      summaryTruncated: frame.summaryTruncated,
+      summaryTokens: frame.summaryTokens,
+      rangeTokens: frame.rangeTokens,
+      checkpointTokens: frame.checkpointTokens,
+      freedTokens: frame.freedTokens,
+      summarizer: frame.summarizer,
+      fallback: frame.fallback,
+      chunks: frame.chunks,
+      usage: frame.usage,
+      promptVersion: frame.promptVersion,
+      checkpointVersion: frame.checkpointVersion,
+      errorInfo: frame.errorInfo,
+    };
+  }
+  return {
+    ...common,
+    status: "failed",
+    stage: frame.stage,
+    code: frame.code,
+    retryable: frame.retryable,
+    viewChanged: frame.viewChanged,
+    errorInfo: frame.errorInfo,
+  };
+}
+
+/**
+ * A `failed` terminal may carry `-1` when the snapshot could not be hydrated
+ * (range unknown). Keep the last known endpoint instead of replacing a real
+ * range with the sentinel; v2 `started`/`applied` ranges are non-negative.
+ */
+function keepIndex(
+  current: number | undefined,
+  value: number | undefined,
+): number | undefined {
+  return value !== undefined && Number.isInteger(value) && value >= 0
+    ? value
+    : current;
+}
+
+function mergeCompaction(
+  current: CompactionItem,
+  frame: CompactionFrame,
+): CompactionItem {
+  const requestId = frame.requestId ?? current.requestId;
+  if (frame.kind === "compaction.started") {
+    return {
+      ...current,
+      status: "started",
+      requestId,
+      fromIndex: keepIndex(current.fromIndex, frame.fromIndex),
+      toIndex: keepIndex(current.toIndex, frame.toIndex),
+      messageCount: frame.messageCount ?? current.messageCount,
+      targetTokens: frame.targetTokens ?? current.targetTokens,
+      rangeTokens: frame.rangeTokens ?? current.rangeTokens,
+      estimatedTokens: frame.estimatedTokens ?? current.estimatedTokens,
+      sourceDigest: frame.sourceDigest ?? current.sourceDigest,
+      reason: frame.reason ?? current.reason,
+      stability: frame.stability ?? current.stability,
+    };
+  }
+  if (frame.kind === "compaction.applied") {
+    return {
+      ...current,
+      status: "applied",
+      requestId,
+      fromIndex: keepIndex(current.fromIndex, frame.fromIndex),
+      toIndex: keepIndex(current.toIndex, frame.toIndex),
+      messageCount: frame.messageCount ?? current.messageCount,
+      summary: frame.summary ?? current.summary,
+      summaryArtifact: frame.summaryArtifact ?? current.summaryArtifact,
+      summaryTruncated: frame.summaryTruncated ?? current.summaryTruncated,
+      summaryTokens: frame.summaryTokens ?? current.summaryTokens,
+      rangeTokens: frame.rangeTokens ?? current.rangeTokens,
+      checkpointTokens: frame.checkpointTokens ?? current.checkpointTokens,
+      freedTokens: frame.freedTokens ?? current.freedTokens,
+      summarizer: frame.summarizer ?? current.summarizer,
+      fallback: frame.fallback,
+      chunks: frame.chunks ?? current.chunks,
+      usage: frame.usage ?? current.usage,
+      promptVersion: frame.promptVersion ?? current.promptVersion,
+      checkpointVersion:
+        frame.checkpointVersion ?? current.checkpointVersion,
+      reason: frame.reason ?? current.reason,
+      stability: frame.stability ?? current.stability,
+      errorInfo: frame.errorInfo,
+    };
+  }
+  return {
+    ...current,
+    status: "failed",
+    requestId,
+    fromIndex: keepIndex(current.fromIndex, frame.fromIndex),
+    toIndex: keepIndex(current.toIndex, frame.toIndex),
+    messageCount: frame.messageCount ?? current.messageCount,
+    stage: frame.stage,
+    code: frame.code,
+    reason: frame.reason ?? current.reason,
+    stability: frame.stability ?? current.stability,
+    retryable: frame.retryable,
+    viewChanged: frame.viewChanged,
+    errorInfo: frame.errorInfo,
+  };
+}
+
+export function compactionMessageCount(
+  item: CompactionItem,
+): number | undefined {
+  if (item.messageCount !== undefined) return item.messageCount;
+  const from = item.fromIndex;
+  const to = item.toIndex;
+  if (from === undefined || to === undefined) return undefined;
+  if (!Number.isInteger(from) || !Number.isInteger(to)) return undefined;
+  if (from < 0 || to < 0 || to < from) return undefined;
+  return to - from;
+}
+
 export function upsertCompaction(
   items: TranscriptItem[],
   frame: CompactionFrame,
 ): TranscriptItem[] {
-  if (frame.kind === "compaction.started") {
-    const item: CompactionItem = {
-      ...base(frame, `compaction-${frame.seq}-${frame.ordinal}`),
-      kind: "compaction",
-      status: "started",
-      fromIndex: frame.fromIndex,
-      toIndex: frame.toIndex,
-    };
-    return cap([...items, item]);
-  }
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const item = items[index];
-    if (item.kind === "compaction" && item.status === "started") {
-      const current = item as CompactionItem;
-      return replaceAt(items, index, {
-        ...current,
-        status: "applied",
-        fromIndex: frame.fromIndex ?? current.fromIndex,
-        toIndex: frame.toIndex ?? current.toIndex,
-        summary: frame.summary,
-        summaryRef: frame.summaryRef,
-        tokens: frame.tokens,
-        fallback: frame.fallback,
-        errorInfo: frame.errorInfo,
-      });
+  const requestId = frame.requestId;
+  // A frame without request correlation is unsupported: no card, ever.
+  if (!requestId) return items;
+  const isStarted = frame.kind === "compaction.started";
+
+  const index = items.findIndex(
+    (item) => item.kind === "compaction" && item.requestId === requestId,
+  );
+  if (index >= 0) {
+    const current = items[index] as CompactionItem;
+    // First real terminal wins.
+    if (current.status === "applied" || current.status === "failed") {
+      return items;
     }
+    // A duplicate started must not revert a client-side interrupted card.
+    if (isStarted && current.status === "interrupted") {
+      return items;
+    }
+    return replaceAt(items, index, mergeCompaction(current, frame));
   }
-  const item: CompactionItem = {
-    ...base(frame, `compaction-${frame.seq}-${frame.ordinal}`),
-    kind: "compaction",
-    status: "applied",
-    fromIndex: frame.fromIndex,
-    toIndex: frame.toIndex,
-    summary: frame.summary,
-    summaryRef: frame.summaryRef,
-    tokens: frame.tokens,
-    fallback: frame.fallback,
-    errorInfo: frame.errorInfo,
+  return cap([
+    ...items,
+    newCompactionItem(frame, `compaction-${requestId}`, requestId),
+  ]);
+}
+
+export function markStartedInterrupted(
+  items: TranscriptItem[],
+): TranscriptItem[] {
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.kind !== "compaction" || item.status !== "started") return item;
+    changed = true;
+    return { ...item, status: "interrupted" as const };
+  });
+  return changed ? next : items;
+}
+
+export function appendReductionFailure(
+  items: TranscriptItem[],
+  frame: ReductionFailedFrame,
+): TranscriptItem[] {
+  const item: NoticeItem = {
+    ...base(frame, `reduction-failed-${frame.seq}-${frame.ordinal}`),
+    kind: "notice",
+    noticeKind: "compaction_reduction_failed",
+    payload: {
+      stage: frame.stage,
+      code: frame.code,
+      message_index: frame.messageIndex,
+      tool_call_id: frame.toolCallId,
+      error_info: frame.errorInfo,
+    },
   };
   return cap([...items, item]);
+}
+
+export function appendReductionStarted(
+  items: TranscriptItem[],
+  frame: ReductionStartedFrame,
+): TranscriptItem[] {
+  const item: NoticeItem = {
+    ...base(frame, `reduction-started-${frame.seq}-${frame.ordinal}`),
+    kind: "notice",
+    noticeKind: "compaction_reduction_started",
+    payload: {
+      message_index: frame.messageIndex,
+      tool_call_id: frame.toolCallId,
+      reason: frame.reason,
+      original_tokens: frame.originalTokens,
+      target_tokens: frame.targetTokens,
+    },
+  };
+  return cap([...items, item]);
+}
+
+export function appendReductionApplied(
+  items: TranscriptItem[],
+  frame: ReductionAppliedFrame,
+): TranscriptItem[] {
+  const item: NoticeItem = {
+    ...base(frame, `reduction-applied-${frame.seq}-${frame.ordinal}`),
+    kind: "notice",
+    noticeKind: "compaction_reduction_applied",
+    payload: {
+      message_index: frame.messageIndex,
+      tool_call_id: frame.toolCallId,
+      tokens: frame.tokens,
+      original_tokens: frame.originalTokens,
+      reducer: frame.reducer,
+    },
+  };
+  return cap([...items, item]);
+}
+
+/** The most recent applied compaction card (the only undoable record). */
+export function latestAppliedCompaction(
+  items: TranscriptItem[],
+): CompactionItem | null {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.kind === "compaction" && item.status === "applied") {
+      return item;
+    }
+  }
+  return null;
+}
+
+/** Drop one compaction card; returns the same array when it was absent. */
+export function removeCompaction(
+  items: TranscriptItem[],
+  requestId: string,
+): TranscriptItem[] {
+  const index = items.findIndex(
+    (item) => item.kind === "compaction" && item.requestId === requestId,
+  );
+  if (index < 0) return items;
+  return [...items.slice(0, index), ...items.slice(index + 1)];
+}
+
+export function latestTerminalCompaction(
+  items: TranscriptItem[],
+): CompactionItem | null {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (
+      item.kind === "compaction" &&
+      (item.status === "applied" || item.status === "failed")
+    ) {
+      return item;
+    }
+  }
+  return null;
 }
 
 export function appendNotice(items: TranscriptItem[], frame: NoticeFrame): TranscriptItem[] {
@@ -354,6 +603,34 @@ export function appendError(items: TranscriptItem[], frame: ErrorFrame): Transcr
     ...base(frame, `error-${frame.seq}-${frame.ordinal}`),
     kind: "error",
     errorInfo: frame.errorInfo,
+    code: frame.code,
+    round: frame.round,
+  };
+  return cap([...items, item]);
+}
+
+/**
+ * A round-level error from `agent.completed` is otherwise only stored in
+ * `lastError`; make it visible without duplicating an `llm.failed` error that
+ * already landed for the same round and code.
+ */
+export function appendCompletedError(
+  items: TranscriptItem[],
+  frame: CompletedFrame,
+): TranscriptItem[] {
+  const info = frame.errorInfo;
+  if (frame.finish !== "error" || !info) return items;
+  const duplicate = items.some(
+    (item) =>
+      item.kind === "error" &&
+      item.round === frame.round &&
+      item.errorInfo.code === info.code,
+  );
+  if (duplicate) return items;
+  const item: ErrorItem = {
+    ...base(frame, `error-${frame.seq}-${frame.ordinal}`),
+    kind: "error",
+    errorInfo: info,
     code: frame.code,
     round: frame.round,
   };

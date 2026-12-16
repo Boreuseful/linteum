@@ -81,7 +81,8 @@ RETRY_MATRIX: dict = {
     CanonicalError.RATE_LIMIT: RetryPolicy(3, 0.5, fallback=True, breaker_count=True),
     CanonicalError.OVERLOADED: RetryPolicy(2, 0.5, fallback=True, breaker_count=True),
     CanonicalError.PROVIDER_DOWN: RetryPolicy(2, 0.5, fallback=True, breaker_count=True),
-    CanonicalError.CONTEXT_OVERFLOW: RetryPolicy(1, 0.0, fallback=False),
+    # Never resent blindly: the Agent owns the one-shot recovery (spec §7.6).
+    CanonicalError.CONTEXT_OVERFLOW: RetryPolicy(0, 0.0, fallback=False),
     CanonicalError.AUTH: RetryPolicy(0, 0.0, fallback=False, breaker_count=True, isolate=True),
     CanonicalError.CONTENT_FILTER: RetryPolicy(0, 0.0, fallback=False),
     CanonicalError.BAD_REQUEST: RetryPolicy(0, 0.0, fallback=False),

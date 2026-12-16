@@ -51,6 +51,12 @@ FEATURES: tuple = (
     "history",
     "subagents",
     "context",
+    # Explicit context compaction on an idle session (compaction spec §14.2),
+    # including reduction frames, summary artifacts/history and the context
+    # policy block: there is only one compaction implementation.
+    "context.compact",
+    # Phase 3: undo the latest compaction record (reductions stay applied).
+    "context.compact.manage",
     "modes",
     "plugins",
     # v0.3: the gateway understands plugin.enable/disable.  Whether it accepts
@@ -91,6 +97,9 @@ KNOWN_COMMANDS: frozenset = frozenset(
         "history.read",
         "artifact.read",
         "session.context",
+        "session.compact",
+        "session.compactions",
+        "session.compaction.delete_last",
         "session.tasks",
         "session.task.stop",
         "mode.list",
@@ -391,6 +400,63 @@ def validate_command(cmd: "Command") -> None:
             raise _bad("session.context.include_messages must be a boolean")
         _integer(args, "offset", minimum=0)
         _integer(args, "limit", minimum=1, maximum=MAX_CONTEXT_PAGE)
+        return
+
+    if cmd.name == "session.compact":
+        if command_session_id(cmd) is None:
+            raise _bad("session.compact requires session_id")
+        extra = set(args) - {"session_id", "reason"}
+        if extra:
+            raise _bad(
+                "session.compact takes only 'reason'",
+                unexpected=sorted(extra),
+            )
+        reason = args.get("reason")
+        if reason is not None and (
+            not isinstance(reason, str) or len(reason) > 200
+        ):
+            raise _bad(
+                "session.compact.reason must be a string of at most 200 characters"
+            )
+        return
+
+    if cmd.name == "session.compactions":
+        if command_session_id(cmd) is None:
+            raise _bad("session.compactions requires session_id")
+        extra = set(args) - {
+            "session_id", "limit", "offset",
+            "include_summary", "include_inflight", "request_id",
+        }
+        if extra:
+            raise _bad(
+                "session.compactions received unexpected arguments",
+                unexpected=sorted(extra),
+            )
+        _integer(args, "limit", minimum=1, maximum=100)
+        _integer(args, "offset", minimum=0)
+        for key in ("include_summary", "include_inflight"):
+            value = args.get(key)
+            if value is not None and not isinstance(value, bool):
+                raise _bad(f"session.compactions.{key} must be a boolean")
+        request_id = _string(args, "request_id")
+        if request_id is not None and len(request_id) > 128:
+            raise _bad("session.compactions.request_id is too long")
+        return
+
+    if cmd.name == "session.compaction.delete_last":
+        if command_session_id(cmd) is None:
+            raise _bad("session.compaction.delete_last requires session_id")
+        extra = set(args) - {"session_id", "request_id"}
+        if extra:
+            raise _bad(
+                "session.compaction.delete_last takes only 'request_id'",
+                unexpected=sorted(extra),
+            )
+        request_id = _string(args, "request_id")
+        if request_id is not None and len(request_id) > 200:
+            raise _bad(
+                "session.compaction.delete_last.request_id is too long"
+            )
         return
 
     if cmd.name == "session.tasks":

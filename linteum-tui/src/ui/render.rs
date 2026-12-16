@@ -137,6 +137,18 @@ pub fn render(frame: &mut Frame, state: &TuiState, theme: &Theme) {
                 render_plugin_panel(area, frame.buffer_mut(), state, theme);
                 cursor = None;
             }
+            Overlay::Compactions => {
+                super::overlays::render_compactions(area, frame.buffer_mut(), state, theme);
+                cursor = None;
+            }
+            Overlay::CompactionSummary => {
+                super::overlays::render_compaction_summary(area, frame.buffer_mut(), state, theme);
+                cursor = None;
+            }
+            Overlay::CompactionUndo => {
+                super::overlays::render_compaction_undo(area, frame.buffer_mut(), state, theme);
+                cursor = None;
+            }
             Overlay::Fatal => {
                 render_fatal(area, frame.buffer_mut(), state, theme);
                 cursor = None;

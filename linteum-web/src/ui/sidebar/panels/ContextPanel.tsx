@@ -1,7 +1,12 @@
 import { RefreshCw } from "lucide-react";
 import { useEffect } from "react";
 import { useStrings } from "../../../hooks/useStrings";
-import { useAppState } from "../../../hooks/useStore";
+import { store, useAppState } from "../../../hooks/useStore";
+import { canRequestCompaction } from "../../../state/session";
+import {
+  compactionMessageCount,
+  latestTerminalCompaction,
+} from "../../../state/transcript";
 import { controller } from "../../../transport/controller";
 import { PanelEmpty, PanelLoading } from "../../common/EmptyState";
 import { formatTokens } from "../../common/format";
@@ -28,6 +33,11 @@ export function ContextPanel(_props: PanelProps) {
   if (!active) return <PanelEmpty>{strings.sidebar.empty}</PanelEmpty>;
 
   const context = active.context;
+  const compaction = latestTerminalCompaction(active.transcript);
+  const compactionGate = canRequestCompaction(state);
+  const messageCount = compaction
+    ? compactionMessageCount(compaction)
+    : undefined;
 
   return (
     <>
@@ -87,7 +97,78 @@ export function ContextPanel(_props: PanelProps) {
         </div>
       ) : null}
 
-      {!active.contextLoading && !context && !active.contextError ? (
+      <div className="panel-section">
+        <div className="panel-section-title">{strings.chat.compactionTitle}</div>
+        {compaction ? (
+          <>
+            <div className="small">
+              <strong>
+                {compaction.status === "applied"
+                  ? strings.chat.compactionAppliedTitle
+                  : strings.chat.compactionFailedTitle}
+              </strong>{" "}
+              {compaction.reason ? (
+                <span className="badge">{compaction.reason}</span>
+              ) : null}
+            </div>
+            {compaction.status === "applied" ? (
+              <div className="small muted">
+                {strings.chat.compactionMessages}: {messageCount ?? "—"} ·{" "}
+                {strings.chat.compactionRangeTokens}:{" "}
+                {formatTokens(compaction.rangeTokens)} ·{" "}
+                {strings.chat.compactionFreedTokens}:{" "}
+                {formatTokens(compaction.freedTokens)} ·{" "}
+                {strings.chat.compactionSummaryTokens}:{" "}
+                {formatTokens(compaction.summaryTokens)}
+              </div>
+            ) : (
+              <div className="small danger">
+                {compaction.stage ?? strings.chat.compactionStageUnknown}
+                {compaction.code ? ` · ${compaction.code}` : ""}
+              </div>
+            )}
+            <div className="row" style={{ flexWrap: "wrap", marginTop: 8 }}>
+              {compaction.status === "applied" &&
+              (compaction.summary || compaction.summaryArtifact) ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() =>
+                    store.dispatch({
+                      type: "ui/openOverlay",
+                      overlay: { kind: "compaction-summary", itemId: compaction.id },
+                    })
+                  }
+                >
+                  {strings.chat.compactionViewSummary}
+                </button>
+              ) : null}
+              {compaction.status === "failed" ? (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => store.dispatch({ type: "ui/activityToggle" })}
+                >
+                  {strings.nav.activity}
+                </button>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <div className="small muted">—</div>
+        )}
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{ marginTop: 8 }}
+          disabled={!compactionGate.ok}
+          onClick={() => controller.compact()}
+        >
+          {strings.slash.compact}
+        </button>
+      </div>
+
+      {!active.contextLoading && !context && !active.contextError && !compaction ? (
         <PanelEmpty>{strings.sidebar.empty}</PanelEmpty>
       ) : null}
     </>
