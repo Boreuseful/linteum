@@ -46,6 +46,7 @@ export function initialActiveSession(
     contextError: null,
     tasksLoading: false,
     compactionCommand: null,
+    pendingInstructionNotices: [],
   };
 }
 

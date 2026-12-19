@@ -304,6 +304,12 @@ export interface ActiveSessionState {
   /** Transient manual-compaction command state; never persisted. */
   compactionCommand: CompactionCommandState | null;
   /**
+   * Instruction notices produced outside an active turn (session open /
+   * resume). They are shown after the next user message, matching the point
+   * where the instructions enter the LLM context.
+   */
+  pendingInstructionNotices?: NoticeItem[];
+  /**
    * Request ids whose `compaction.removed` frame was already applied. Late or
    * replayed started/applied frames for these ids must not resurrect a card.
    */
