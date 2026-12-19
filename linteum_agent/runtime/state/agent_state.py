@@ -23,6 +23,10 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ...bus.event import INLINE_LIMIT, Event
+from ..instructions.payload import (
+    is_instruction_message,
+    validate_instruction_message,
+)
 from ..context import (
     CHECKPOINT_VERSION,
     COMPACTION_REASONS,
@@ -497,12 +501,24 @@ class AgentState:
             size = len(json.dumps(msg, ensure_ascii=False).encode("utf-8"))
             if size > INLINE_LIMIT:  # I15
                 problems.append(f"I15: message[{index}] is {size}B > {INLINE_LIMIT}B")
+            if is_instruction_message(msg):
+                problem = validate_instruction_message(msg)
+                if problem is not None:
+                    problems.append(
+                        f"INSTR: messages[{index}] {problem}"
+                    )
         for index, msg in enumerate(self.step_inbox):
             size = len(json.dumps(msg, ensure_ascii=False).encode("utf-8"))
             if size > INLINE_LIMIT:  # I15 / T5
                 problems.append(
                     f"I15: step_inbox[{index}] is {size}B > {INLINE_LIMIT}B"
                 )
+            if is_instruction_message(msg):
+                problem = validate_instruction_message(msg)
+                if problem is not None:
+                    problems.append(
+                        f"INSTR: step_inbox[{index}] {problem}"
+                    )
         last_to = 0
         compaction_requests: set = set()
         for index, record in enumerate(self.compactions):

@@ -52,6 +52,7 @@ from .schema import (
     GatewayLimits,
     GatewaySettings,
     HistorySettings,
+    InstructionSettings,
     Issue,
     ModeSettings,
     PluginSettings,
@@ -79,10 +80,12 @@ from .service import (
 )
 from .paths import (
     AGENT_DIRNAME,
+    AGENTS_HOME_ENV,
     CONFIG_PATH_ENV,
     DEFAULT_CONFIG_FILENAME,
     HOME_ENV,
     default_config_path,
+    linteum_agents_home,
     linteum_home,
 )
 from .store import ConfigStore, default_config_yaml, to_yaml
@@ -105,6 +108,7 @@ __all__ = [
     "GatewayLimits",
     "GatewaySettings",
     "HistorySettings",
+    "InstructionSettings",
     "Issue",
     "LLMConfig",
     "LogConfig",
@@ -130,12 +134,14 @@ __all__ = [
     "get_spec",
     # store
     "AGENT_DIRNAME",
+    "AGENTS_HOME_ENV",
     "CONFIG_PATH_ENV",
     "DEFAULT_CONFIG_FILENAME",
     "HOME_ENV",
     "ConfigStore",
     "default_config_path",
     "default_config_yaml",
+    "linteum_agents_home",
     "linteum_home",
     "to_yaml",
     # service

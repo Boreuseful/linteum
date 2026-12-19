@@ -17,6 +17,7 @@ Two structural properties fall out of this shape:
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 from typing import Optional, Sequence
@@ -37,6 +38,11 @@ from ..context import (
     validate_compaction_commit,
 )
 from ..errors import ErrorSource, error_info
+from ..instructions.payload import (
+    is_instruction_message,
+    validate_instruction_payload,
+)
+from ..instructions.reinject import reinject_compacted_instructions
 from ..recovery import assert_supported_compaction_history
 from ..reduction import has_reducible_text
 from ..state import AgentState, Budget, phases
@@ -177,6 +183,7 @@ class Agent:
         bus = self.bus
         for pattern, handler in (
             ("user.message", self.on_user),
+            ("context.instructions.injected", self.on_instructions_injected),
             ("user.interrupt", self.on_interrupt),
             ("llm.completed", self.on_llm),
             ("llm.failed", self.on_llm_failed),
@@ -598,6 +605,78 @@ class Agent:
         ):
             await self._promote_inflight(ev)
 
+    async def on_instructions_injected(self, ev: Event) -> None:
+        """Append one workspace-instructions baseline/increment message.
+
+        Pure state append: no phase change, no intent, no I/O.  The body must
+        stay await-free so a published baseline reduces before any later
+        ``user.message`` handler can acquire the reducer lock.
+        """
+        if not self._mine(ev):
+            return
+        problem = validate_instruction_payload(ev.payload)
+        if problem is not None:
+            self._instructions_warning(ev, problem)
+            self.state.observe(ev)
+            return
+        self.state.observe(ev)
+        messages = (
+            ev.payload["messages"]
+            if "messages" in ev.payload
+            else [ev.payload["message"]]
+        )
+        stored_messages = [
+            {
+                "role": "user",
+                "content": message["content"],
+                "source": copy.deepcopy(message["source"]),
+            }
+            for message in messages
+        ]
+        if self.state.phase == phases.IDLE:
+            self.state.messages.extend(stored_messages)
+        else:
+            self.state.step_inbox.extend(stored_messages)
+        self._tick()
+
+    def _instructions_warning(self, ev: Event, detail: str) -> None:
+        self._log_instructions_warning(
+            detail,
+            msg="invalid workspace instructions event",
+            event_id=getattr(ev, "id", ""),
+            seq=getattr(ev, "seq", 0),
+        )
+
+    def _reinject_warning(self, detail: str) -> None:
+        self._log_instructions_warning(
+            detail,
+            msg="workspace instruction reinjection skipped",
+        )
+
+    def _log_instructions_warning(
+        self,
+        detail: str,
+        *,
+        msg: str,
+        event_id: str = "",
+        seq: int = 0,
+    ) -> None:
+        emit = getattr(self.bus, "emit_log", None)
+        if emit is None:
+            return
+        try:
+            emit({
+                "kind": "instructions",
+                "level": "warning",
+                "msg": msg,
+                "session_id": self.session_id,
+                "event_id": event_id,
+                "seq": seq,
+                "detail": detail,
+            })
+        except Exception:  # noqa: BLE001 - a log sink must never break the reducer
+            pass
+
     def _call_name(self, call_id: str) -> Optional[str]:
         """Find the model's tool name for ``call_id`` in recorded messages."""
         for message in reversed(self.state.messages):
@@ -625,6 +704,7 @@ class Agent:
     def _has_user_input(self) -> bool:
         return any(
             not message.get("background_notification")
+            and not is_instruction_message(message)
             for message in self.state.step_inbox
         )
 
@@ -1191,11 +1271,13 @@ class Agent:
             return
 
         self.state.observe(ev)
-        self.state.compactions.append(
-            self._compaction_record(payload, request_id=request_id)
-        )
+        record = self._compaction_record(payload, request_id=request_id)
+        self.state.compactions.append(record)
         self.state.pending_compaction = None
         self.state.note_compaction_terminal(request_id, "applied")
+        reinject_compacted_instructions(
+            self.state, record, warn=self._reinject_warning
+        )
         self._tick()
         await self._after_compaction_success(ev, pending)
 
@@ -1222,10 +1304,12 @@ class Agent:
             # Agent-authored failed terminal later (spec §11.2).
             self.state.note_compaction_terminal(request_id, "failed")
             return
-        self.state.compactions.append(
-            self._compaction_record(payload, request_id=request_id)
-        )
+        record = self._compaction_record(payload, request_id=request_id)
+        self.state.compactions.append(record)
         self.state.note_compaction_terminal(request_id, "applied")
+        reinject_compacted_instructions(
+            self.state, record, warn=self._reinject_warning
+        )
         if str(payload.get("reason") or "") == "manual":
             self._flush_inbox()
             if self.state.phase != phases.IDLE and phases.can_transition(
@@ -2982,6 +3066,8 @@ class Agent:
         etype = ev.type
         if etype == "user.message":
             await self.on_user(ev)
+        elif etype == "context.instructions.injected":
+            await self.on_instructions_injected(ev)
         elif etype == "user.interrupt":
             await self.on_interrupt(ev)
         elif etype == "llm.completed":

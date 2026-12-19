@@ -324,6 +324,21 @@ class PluginSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class InstructionSettings:
+    """Workspace instruction (AGENTS.md / CLAUDE.md) baseline loading."""
+
+    enabled: bool = True
+    max_bytes: int = 64 * 1024
+    max_source_bytes: int = 1024 * 1024
+    project_root_markers: tuple[str, ...] = (".git",)
+    instruction_file_candidates: tuple[str, ...] = ("AGENTS.md", "CLAUDE.md")
+    local_instruction_file_candidates: tuple[str, ...] = (
+        "AGENTS.local.md",
+        "CLAUDE.local.md",
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class AgentSettings:
     """Everything that shapes an Agent, except the per-session workspace.
 
@@ -349,6 +364,7 @@ class AgentSettings:
     )
     fallbacks: tuple[LLMConfig, ...] = ()
     context: ContextSettings = field(default_factory=ContextSettings)
+    instructions: InstructionSettings = field(default_factory=InstructionSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
     skills: SkillsSettings = field(default_factory=SkillsSettings)
     subagents: SubagentSettings = field(default_factory=SubagentSettings)
@@ -970,6 +986,46 @@ def validate_config(
                         key = f"agent.context.{name}"
                         break
                 _issue(issues, key, "E_CONFIG_RANGE", text)
+
+    # -- agent.instructions ---------------------------------------------
+    instructions = agent.instructions
+    if not 0 < instructions.max_bytes <= 64 * 1024:
+        _issue(issues, "agent.instructions.max_bytes", "E_CONFIG_RANGE",
+               "must be within (0, 65536]")
+    if instructions.max_source_bytes <= 0:
+        _issue(issues, "agent.instructions.max_source_bytes", "E_CONFIG_RANGE",
+               "must be > 0")
+    for field_name in (
+        "instruction_file_candidates",
+        "local_instruction_file_candidates",
+    ):
+        for index, name in enumerate(getattr(instructions, field_name)):
+            if (
+                not isinstance(name, str)
+                or not name.strip()
+                or "/" in name
+                or "\\" in name
+                or name in (".", "..")
+            ):
+                _issue(
+                    issues,
+                    f"agent.instructions.{field_name}",
+                    "E_CONFIG_RANGE",
+                    f"entry {index} must be a file name without path separators",
+                )
+    for index, marker in enumerate(instructions.project_root_markers):
+        if (
+            not isinstance(marker, str)
+            or not marker.strip()
+            or "/" in marker
+            or "\\" in marker
+        ):
+            _issue(
+                issues,
+                "agent.instructions.project_root_markers",
+                "E_CONFIG_RANGE",
+                f"entry {index} must be a non-empty name without path separators",
+            )
 
     # -- agent.tools ----------------------------------------------------
     if config.agent.tools.approval not in ("ask", "allow", "deny"):

@@ -114,6 +114,8 @@ KNOWN_TYPES: frozenset = frozenset(
         "context.compaction.failed",
         # Phase 3: undo the latest checkpoint record (reductions stay applied).
         "context.compaction.removed",
+        # Phase 1 workspace instructions baseline (context injection).
+        "context.instructions.injected",
         # Deterministic, persistent tool-output reduction (compaction design §3.2)
         "context.reduction.requested",
         "context.reduction.applied",
