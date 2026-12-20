@@ -157,6 +157,14 @@ agent:
     allow_fallback: true          # deterministic fallback on summary failure
     summary_profile: ""           # empty = deterministic summarizer
 
+  instructions:
+    enabled: true                 # load AGENTS.md / CLAUDE.md baselines on activation
+    max_bytes: 65536              # per-chain byte budget; default and cap 64 KiB
+    max_source_bytes: 1048576     # single source file limit; larger files are skipped
+    project_root_markers: [.git]  # nearest ancestor containing one is the project root
+    instruction_file_candidates: [AGENTS.md, CLAUDE.md]
+    local_instruction_file_candidates: [AGENTS.local.md, CLAUDE.local.md]
+
   tools:
     approval: ask                 # ask | allow | deny
     auto_approve: []              # names that skip the gate when approval=ask
@@ -280,6 +288,40 @@ the deterministic summarizer; `false` reports the compaction failure instead.
 Clients expose `/compact` (compact now), `/compactions` (browse history and
 summaries), and `/compactions undo [request_id]` (drop the latest record).
 Undo never restores trimmed tool output or rewrites replies already produced.
+
+### Workspace instructions
+
+`agent.instructions` is enabled by default. When a session (including a
+subagent session) is activated, the host loads `AGENTS.md` / `CLAUDE.md`
+instructions and injects them into the conversation as source-tagged user
+messages. Sources are:
+
+- user-global: `~/.linteum/AGENTS.md` and `~/.agents/AGENTS.md`
+  (`LINTEUM_HOME` and `LINTEUM_AGENTS_HOME` override the roots);
+- project chain: the nearest ancestor containing one of
+  `project_root_markers` (default `.git`) down to the session workspace, reading
+  `instruction_file_candidates` (`AGENTS.md`, `CLAUDE.md`) plus
+  `local_instruction_file_candidates` (`AGENTS.local.md`, `CLAUDE.local.md`) in
+  each directory.
+
+Workspace root instructions are part of the baseline batch; subfolder
+instructions are separate batches loaded when a successful `read_file`,
+`write_file` or `edit_file` call touches that directory (or when the scope is
+already active), and are budgeted independently.
+
+`max_bytes` is the byte budget per chain and per batch, with a default and hard
+cap of 64 KiB (`0 < max_bytes <= 65536`). A batch that does not fit is split
+into consecutive messages under the single-message limit rather than truncated;
+when the chain budget itself overflows, broader instructions are omitted or
+truncated with a notice first so more specific instructions are kept. Sources
+larger than `max_source_bytes` (default 1 MiB) are skipped. Candidate and marker
+entries must be plain names without path separators.
+
+File-touch refresh reconciles edited or new instructions after successful file
+tool calls and publishes replacements and removals; a failed group read is
+atomic and warnings never fail the tool. Replay never reads workspace files;
+live activation reconciles disk state and may publish a replacement baseline or
+removal when it differs from the visible instructions.
 
 ### Capability plugins
 

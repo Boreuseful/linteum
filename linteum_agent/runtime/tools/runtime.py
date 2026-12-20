@@ -26,11 +26,12 @@ events and publishes events, and the agent reduces them independently (P1/P3).
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import json
 from collections import OrderedDict
 from collections.abc import Collection, Iterable
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from ...bus.artifact import NullArtifactStore
 from ...bus.errors import ErrorCode
@@ -91,6 +92,7 @@ class ToolRuntime:
         approval_policy_for: Optional[Callable[[str], Optional[str]]] = None,
         auto_approve: Collection[str] = (),
         max_background_timeout: float = 86400.0,
+        after_tool_success: Optional[Callable[..., Any]] = None,
     ) -> None:
         if approval_policy not in ("ask", "allow", "deny"):
             raise ValueError(
@@ -123,6 +125,9 @@ class ToolRuntime:
         self.inline_limit = inline_limit
         #: Upper bound for ``background: true`` timeouts (``0`` = no clamp).
         self.max_background_timeout = float(max_background_timeout or 0.0)
+        #: Optional host hook invoked after a successful real execution and
+        #: before the success terminal is published (context injection).
+        self.after_tool_success = after_tool_success
         # Sharing the bus pool keeps ``bus.wait_until_idle()`` covering tool
         # work.  Tool jobs are submitted on the pool's execution lane so a
         # blocked tool cannot consume the session's dispatch slots (AR-16).
@@ -441,6 +446,8 @@ class ToolRuntime:
                 async with asyncio.timeout(timeout):          # hard timeout
                     out = await self.sandbox.run(spec, args, token, progress, call_id=call_id)
             result = {"ok": True, "output": self._normalise(out)}
+            if self.after_tool_success is not None:
+                await self._notify_tool_success(ev, call_id, spec, args)
         except asyncio.CancelledError:                        # I19 — never swallow
             try:
                 await self._finish(ev, call_id, self._error(
@@ -462,6 +469,35 @@ class ToolRuntime:
             result = self._error(E_TOOL_ERROR, f"{type(exc).__name__}: {exc}", exc=exc,
                                  location=LOCATION_EXECUTE, retryable=True)
         await self._finish(ev, call_id, result)
+
+    async def _notify_tool_success(self, ev, call_id, spec, args) -> None:
+        """Run the optional host success hook without breaking tool pairing."""
+        hook = self.after_tool_success
+        if hook is None:
+            return
+        try:
+            await hook(
+                session_id=ev.session_id,
+                call_id=call_id,
+                tool_name=spec.name,
+                args=copy.deepcopy(args),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - hook must not break tools
+            emit = getattr(self.bus, "emit_log", None)
+            if emit is not None:
+                try:
+                    emit({
+                        "kind": "tool_hook",
+                        "level": "warning",
+                        "msg": f"after_tool_success hook failed: {exc}",
+                        "session_id": ev.session_id,
+                        "call_id": call_id,
+                        "tool_name": spec.name,
+                    })
+                except Exception:  # noqa: BLE001 - observability only
+                    pass
 
     async def _finish(self, ev, call_id, result: dict, dedup: bool = False) -> None:
         """Externalise oversized output, record the result, publish the outcome."""

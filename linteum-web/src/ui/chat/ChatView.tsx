@@ -4,6 +4,7 @@ import { useStrings } from "../../hooks/useStrings";
 import { useAppState } from "../../hooks/useStore";
 import { controller } from "../../transport/controller";
 import { EmptyState } from "../common/EmptyState";
+import { displayedTranscript } from "../../state/transcript";
 import { CompactionStatusBanner } from "./CompactionStatusBanner";
 import { evaluateScroll } from "./scroll";
 import { TranscriptItemView } from "./TranscriptItemView";
@@ -12,6 +13,7 @@ export function ChatView() {
   const strings = useStrings();
   const state = useAppState();
   const active = state.active;
+  const visibleTranscript = active ? displayedTranscript(active.transcript) : [];
   const scrollRef = useRef<HTMLDivElement>(null);
   const lastScrollTop = useRef(0);
   // Synchronous copy of `atBottom`: a scroll event must win over a transcript
@@ -99,10 +101,10 @@ export function ChatView() {
                 {strings.chat.loadingSessionHint}
               </span>
             </div>
-          ) : active.transcript.length === 0 ? (
+          ) : visibleTranscript.length === 0 ? (
             <EmptyState icon={<MessageSquare size={26} />} title={strings.chat.emptySession} />
           ) : (
-            active.transcript.map((item) => (
+            visibleTranscript.map((item) => (
               <TranscriptItemView key={item.id} item={item} />
             ))
           )}

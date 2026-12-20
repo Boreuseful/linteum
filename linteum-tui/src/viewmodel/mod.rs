@@ -42,8 +42,8 @@ pub use subagents::{
     ContextMessage, SubagentContextView, SubagentStatus, SubagentView, SubagentsState,
 };
 pub use transcript::{
-    ApprovalCard, AssistantItem, CompactionCard, CompactionStatus, ErrorCard, GapMarker, Item,
-    ScrollState, ToolCard, ToolState, Transcript, UserItem,
+    ApprovalCard, AssistantItem, CompactionCard, CompactionStatus, ErrorCard, GapMarker,
+    InstructionItem, Item, ScrollState, ToolCard, ToolState, Transcript, UserItem,
 };
 
 use std::time::Duration;
@@ -608,6 +608,8 @@ fn open_selected_session(state: &mut TuiState) -> Vec<Effect> {
     state.overlay = None;
     state.cursor.reset();
     state.transcript = Default::default();
+    state.pending_instructions.clear();
+    state.turn_active = false;
     state.usage = Default::default();
     state.subagents = Default::default();
     state.queue = Default::default();
@@ -769,6 +771,8 @@ fn reduce_command_result(state: &mut TuiState, result: &CommandResult) -> Vec<Ef
                 round: info.round,
                 ..Default::default()
             });
+            state.pending_instructions.clear();
+            state.turn_active = false;
             state.overlay = None;
             effects.extend(subscribe_effect(state, 0));
             effects.extend(compaction::request_policy(state));
@@ -1094,6 +1098,8 @@ fn exit_session(state: &mut TuiState) -> Vec<Effect> {
 
     state.cursor.reset();
     state.transcript = Default::default();
+    state.pending_instructions.clear();
+    state.turn_active = false;
     state.usage = Default::default();
     state.subagents = Default::default();
     state.queue = Default::default();

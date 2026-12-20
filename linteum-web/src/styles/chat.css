@@ -133,6 +133,10 @@
   overflow-wrap: anywhere;
 }
 
+.instruction-injection .reasoning-body {
+  margin-top: 0;
+}
+
 /* -- tool cards ---------------------------------------------------------- */
 
 .tool-card {

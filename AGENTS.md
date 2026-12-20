@@ -175,6 +175,30 @@ change requires breaking one, stop and redesign the change.
   LLM request and clears it when cancelling a prepare transaction;
   `_close_half_round` clears a stale IDLE flag on restore (no provider stream
   survives a restart to deliver the late completion).
+- Context injection (`agent.instructions`, default on):
+  `AgentHost._activate` / `open_subagent_session` bind an
+  `InstructionService`, reconcile user-global (`LINTEUM_HOME`,
+  `LINTEUM_AGENTS_HOME`) and project-chain `AGENTS.md`/`CLAUDE.md` baselines
+  before returning the handle, and publish `context.instructions.injected`
+  (core-owned). The Agent reducer only appends source-tagged user messages
+  (`source.kind="workspace-instructions"`, idle: `messages`; busy:
+  `step_inbox`), never changes phase or publishes `llm.request`;
+  `normalise_message` drops `source`, `_boundary_kind` returns `"other"` and
+  `_has_user_input` ignores it. The renderer uses per-chain `max_bytes`
+  (default/cap 64 KiB), batch-independent budgets, and splits an oversized
+  batch into consecutive messages within `INLINE_LIMIT - 512`. Compaction
+  reinjection copies instruction messages in the new record range to the
+  tail with `reinjected_after` (baseline copy uses the replacement intro); no
+  new WAL event and no disk read. Replay/restore never read files; live
+  activation reconciles disk state and may publish a replacement baseline,
+  reset text, or remove/replace updates. Phase 2: `ToolRuntime` invokes the
+  optional `after_tool_success` hook before a successful terminal for
+  `read_file`/`write_file`/`edit_file`; `InstructionService` serializes
+  per-session reconcile with an in-memory overlay, probes baseline and
+  touched/visible candidate groups, treats group read errors as atomic
+  rollbacks and oversized files as temporarily unavailable, and publishes
+  baseline-range changes separately from workspace-subfolder batches.
+  Malformed injected payloads are observed with a warning, never stored.
 - `OpenAIAdapter.astream` (and every subclass, including the DeepSeek adapter)
   forces `stream=True` on the wire even when `LlmRequest.stream` is false:
   `BaseAdapter.acomplete` is implemented as "a stream of one". A non-streaming

@@ -48,7 +48,7 @@ from ..bus.bus import InMemoryEventBus
 from ..bus.event import Event, uuid7
 from ..bus.scheduler.cancel import CancelRegistry
 from ..config.options import SessionOptions
-from ..config.schema import AppConfig, ConfigError
+from ..config.schema import AppConfig, ConfigError, InstructionSettings
 from ..config.service import ConfigService, EffectiveConfig, env_var_for
 from ..storage.artifacts import FileArtifactStore
 from ..storage.base import SessionInfo, StorageBundle
@@ -72,6 +72,8 @@ from .context import (
     resolve_window_tokens,
 )
 from .interrupt import InterruptController
+from .instructions import has_baseline_instructions, load_baseline_message
+from .instructions.service import InstructionService
 from .llm.adapters import create_adapter
 from .llm.executor import LLMExecutor
 from .llm.registry import (
@@ -398,6 +400,10 @@ class AgentHost:
         self.tool_registries = WorkspaceToolRegistries(
             self.workspaces, factory=self._make_tools
         )
+        self.instruction_service = InstructionService(
+            self.bus,
+            log=lambda record: self._log(record),
+        )
         self.tool_runtime = ToolRuntime(
             self.bus,
             ToolRegistry(),                     # fallback; per-session registries win
@@ -410,6 +416,7 @@ class AgentHost:
             approval_policy_for=self.approval_policy_for,
             auto_approve=cfg.agent.tools.auto_approve,
             max_background_timeout=cfg.agent.background.max_timeout_s,
+            after_tool_success=self.instruction_service.after_tool_success,
         )
         if cfg.agent.background.enabled or cfg.agent.subagents.force_background:
             self._ensure_background_manager(cfg)
@@ -2322,6 +2329,16 @@ class AgentHost:
                 )
             if subagent_settings.enabled:
                 self._ensure_orchestrator()
+            if cfg.agent.instructions.enabled:
+                self.instruction_service.bind_session(
+                    session_id=info.session_id,
+                    workspace=workspace,
+                    agent=agent,
+                    settings=cfg.agent.instructions,
+                )
+                await self.instruction_service.on_session_activated(
+                    info.session_id,
+                )
             return handle
         except ModeError as exc:
             self._rollback_activation(info.session_id)
@@ -2356,6 +2373,10 @@ class AgentHost:
             })
 
     def _rollback_activation(self, session_id: str) -> None:
+        self.instruction_service.unbind_session(session_id)
+        handle = self._handles.pop(session_id, None)
+        if handle is not None:
+            handle.agent.close()
         self._release_lease(session_id)
         self._workspace_by_session.pop(session_id, None)
         self._skill_catalogs.pop(session_id, None)
@@ -2438,6 +2459,7 @@ class AgentHost:
             self.background.cancel_session(session_id)
         if self.orchestrator is not None:
             self.orchestrator.cancel_parent(session_id)
+        self.instruction_service.unbind_session(session_id)
         handle = self._handles.pop(session_id, None)
         if handle is not None:
             handle.agent.close()
@@ -2749,7 +2771,100 @@ class AgentHost:
             mode_binding=None,
         )
         self._handles[child_id] = handle
+        try:
+            if cfg.agent.instructions.enabled:
+                self.instruction_service.bind_session(
+                    session_id=child_id,
+                    workspace=workspace,
+                    agent=agent,
+                    settings=cfg.agent.instructions,
+                )
+                await self.instruction_service.on_session_activated(child_id)
+        except BaseException:
+            self.instruction_service.unbind_session(child_id)
+            self._handles.pop(child_id, None)
+            self._approval_policies.pop(child_id, None)
+            self._workspace_by_session.pop(child_id, None)
+            self._skill_catalogs.pop(child_id, None)
+            self._active_skill_catalogs.pop(child_id, None)
+            self.tool_registries.drop(child_id)
+            agent.close()
+            await self._delete_failed_create(child_id)
+            raise
         return handle
+
+    async def _inject_baseline_instructions(
+        self,
+        *,
+        session_id: str,
+        workspace_root: Path,
+        agent: Agent,
+        settings: InstructionSettings,
+    ) -> None:
+        """Publish the workspace-instruction baseline once per session."""
+        if not settings.enabled:
+            return
+        if has_baseline_instructions(agent.state):
+            return
+        try:
+            result = await load_baseline_message(workspace_root, settings)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - opening must not be blocked
+            self._log({
+                "kind": "instructions",
+                "level": "warning",
+                "msg": f"failed to load workspace instructions: {exc}",
+                "ts": time.time(),
+                "session_id": session_id,
+            })
+            return
+        for warning in result.warnings:
+            self._log({
+                "kind": "instructions",
+                "level": "warning",
+                "msg": warning,
+                "ts": time.time(),
+                "session_id": session_id,
+            })
+        if result.message is None:
+            return
+        messages = list(getattr(result, "messages", ()) or ())
+        if not messages and result.message is not None:
+            messages = [result.message]
+        if not messages:
+            return
+        payload = (
+            {"message": messages[0]}
+            if len(messages) == 1
+            else {"messages": messages}
+        )
+        try:
+            committed = await self.bus.publish(Event.create(
+                "context.instructions.injected",
+                payload,
+                session_id=session_id,
+                trace_id=agent.state.trace_id,
+            ))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - degradation only logs
+            self._log({
+                "kind": "instructions",
+                "level": "warning",
+                "msg": f"failed to publish workspace instructions: {exc}",
+                "ts": time.time(),
+                "session_id": session_id,
+            })
+            return
+        if committed is None:
+            self._log({
+                "kind": "instructions",
+                "level": "warning",
+                "msg": "baseline injection was not committed",
+                "ts": time.time(),
+                "session_id": session_id,
+            })
 
     # -- reads --------------------------------------------------------------
     async def list_sessions(

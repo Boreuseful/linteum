@@ -24,8 +24,8 @@ use super::sidebar::SidebarState;
 use super::slash::SlashState;
 use super::subagents::SubagentsState;
 use super::transcript::{
-    ApprovalCard, AssistantItem, ErrorCard, GapMarker, Item, ToolCard, ToolState, Transcript,
-    UserItem,
+    ApprovalCard, AssistantItem, ErrorCard, GapMarker, InstructionItem, Item, ToolCard, ToolState,
+    Transcript, UserItem,
 };
 
 /// The state of the transport/subscription.
@@ -297,6 +297,11 @@ pub struct TuiState {
     pub session: Option<SessionView>,
     pub usage: UsageView,
     pub transcript: Transcript,
+    /// Instruction notices prepared outside an active turn; shown after the
+    /// next user message so they appear when they enter the LLM context.
+    pub pending_instructions: Vec<InstructionItem>,
+    /// True between a user message and its `agent.completed`.
+    pub turn_active: bool,
     pub queue: QueueState,
     pub approvals: ApprovalState,
     pub pending_tools: BTreeMap<String, ToolCard>,
@@ -420,6 +425,7 @@ impl TuiState {
                         ensure_session(self, frame.session_id.as_deref()).phase = to.to_owned();
                     }
                     if to == "idle" {
+                        self.turn_active = false;
                         super::compaction::mark_started_interrupted(self);
                     }
                 }
@@ -431,10 +437,14 @@ impl TuiState {
                 super::compaction::apply_frame(self, frame);
             }
             "notice" => {
-                if frame.payload.get("kind").and_then(Value::as_str) == Some("subagent_cancel") {
+                let kind = frame.payload.get("kind").and_then(Value::as_str);
+                if kind == Some("instructions_injected") {
+                    super::notices::apply_instructions_injected(self, &frame.payload);
+                }
+                if kind == Some("subagent_cancel") {
                     self.subagents.apply_cancel(&frame.payload);
                 }
-                if !replay {
+                if !replay && kind != Some("instructions_injected") {
                     super::notices::route_notice(self, &frame.payload);
                 }
             }
@@ -492,6 +502,9 @@ fn apply_snapshot(state: &mut TuiState, frame: &Frame, replay: bool) {
         }
     }
 
+    if let Some(phase) = str_field(payload, "phase") {
+        state.turn_active = !matches!(phase, "idle" | "paused");
+    }
     if let Some(usage) = payload.get("usage") {
         set_usage(state, usage);
     }
@@ -594,6 +607,11 @@ fn apply_user_message(state: &mut TuiState, frame: &Frame) {
         client_message_id,
         text,
     }));
+    let pending = std::mem::take(&mut state.pending_instructions);
+    for instruction in pending {
+        state.transcript.items.push(Item::Instruction(instruction));
+    }
+    state.turn_active = true;
 }
 
 fn apply_assistant_started(state: &mut TuiState, frame: &Frame, replay: bool) {
@@ -994,6 +1012,7 @@ fn apply_approval_resolved(state: &mut TuiState, frame: &Frame) {
 }
 
 fn apply_agent_completed(state: &mut TuiState, frame: &Frame, replay: bool) {
+    state.turn_active = false;
     if !replay {
         ensure_session(state, frame.session_id.as_deref()).phase = "idle".to_owned();
     }
@@ -1023,6 +1042,8 @@ fn apply_bye(state: &mut TuiState, frame: &Frame) {
 pub(crate) fn reset_after_session_loss(state: &mut TuiState, reason: &str) {
     state.session = None;
     state.transcript = Transcript::default();
+    state.pending_instructions.clear();
+    state.turn_active = false;
     state.compaction = super::compaction::CompactionState::default();
     state.subagents = SubagentsState::default();
     state.queue = QueueState::default();

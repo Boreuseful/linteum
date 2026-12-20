@@ -70,6 +70,7 @@ import {
   appendCompletedError,
   appendError,
   appendNotice,
+  appendPendingInstructionNotices,
   appendReductionApplied,
   appendReductionFailure,
   appendReductionStarted,
@@ -77,6 +78,7 @@ import {
   finalizeAssistant,
   latestAppliedCompaction,
   markStartedInterrupted,
+  noticeItem,
   removeCompaction,
   startAssistant,
   upsertCompaction,
@@ -358,9 +360,18 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
   let catalog = state.catalog;
 
   switch (frame.kind) {
-    case "user.message":
-      next = { ...next, transcript: appendUser(next.transcript, frame) };
+    case "user.message": {
+      const transcript = appendUser(next.transcript, frame);
+      next = {
+        ...next,
+        transcript: appendPendingInstructionNotices(
+          transcript,
+          next.pendingInstructionNotices,
+        ),
+        pendingInstructionNotices: [],
+      };
       break;
+    }
 
     case "assistant.started":
       next = { ...next, transcript: startAssistant(next.transcript, frame) };
@@ -437,7 +448,20 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
       }
       break;
 
-    case "notice":
+    case "notice": {
+      const inActiveTurn =
+        (next.busy || phaseIsBusy(next.phase)) &&
+        next.transcript.some((item) => item.kind === "user");
+      if (frame.noticeKind === "instructions_injected" && !inActiveTurn) {
+        next = {
+          ...next,
+          pendingInstructionNotices: [
+            ...(next.pendingInstructionNotices ?? []),
+            noticeItem(frame),
+          ],
+        };
+        break;
+      }
       next = { ...next, transcript: appendNotice(next.transcript, frame) };
       if (frame.noticeKind === "interrupt") {
         // Background cancels are task-local; foreground interrupts resolve
@@ -455,6 +479,7 @@ function reduceFrame(state: AppState, frame: ViewFrame): Reduced {
         next = { ...next, busy: false, streaming: null, approvals };
       }
       break;
+    }
 
     case "subagent.requested":
       next = applySubagentUpdate(next, frame.callId, {

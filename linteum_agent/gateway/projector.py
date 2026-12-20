@@ -130,6 +130,34 @@ def _busy(phase: str, pending: set, approvals: dict, streaming: Optional[dict]) 
     )
 
 
+def _instruction_paths(payload: dict) -> list[str]:
+    """Deduplicated display paths from an instruction injection payload."""
+    messages: list = []
+    single = payload.get("message")
+    if isinstance(single, dict):
+        messages.append(single)
+    many = payload.get("messages")
+    if isinstance(many, list):
+        messages.extend(item for item in many if isinstance(item, dict))
+    paths: list[str] = []
+    seen: set[str] = set()
+    for message in messages:
+        source = message.get("source")
+        if not isinstance(source, dict):
+            continue
+        changes = source.get("changes")
+        if not isinstance(changes, list):
+            continue
+        for change in changes:
+            if not isinstance(change, dict):
+                continue
+            path = change.get("path")
+            if isinstance(path, str) and path and path not in seen:
+                seen.add(path)
+                paths.append(path)
+    return paths
+
+
 def _preview_text(text: str, limit: int = PREVIEW_LIMIT) -> str:
     if len(text) <= limit:
         return text
@@ -1113,6 +1141,14 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
             "provider": payload.get("provider"),
             "model": payload.get("model"),
         }))
+
+    elif etype == "context.instructions.injected":
+        files = _instruction_paths(payload)
+        if files:
+            frames.append(ProjectedFrame("notice", {
+                "kind": "instructions_injected",
+                "files": files,
+            }))
 
     elif etype in ("memory.write.applied", "memory.deleted", "system.session.erased"):
         kind = {

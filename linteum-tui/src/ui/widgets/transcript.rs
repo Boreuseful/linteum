@@ -8,6 +8,7 @@ use ratatui::widgets::Widget;
 
 use crate::render::markdown::{render_markdown, wrap_lines};
 use crate::ui::Theme;
+use crate::viewmodel::notices::instruction_labels;
 use crate::viewmodel::{Item, TuiState};
 
 use super::compaction_card::compaction_card_lines;
@@ -35,6 +36,24 @@ pub fn transcript_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line
                 } else {
                     lines.extend(plain_lines(&assistant.text, theme.text));
                 }
+                lines.push(Line::from(""));
+            }
+            Item::Instruction(instruction) => {
+                let workspace = state
+                    .session
+                    .as_ref()
+                    .and_then(|session| session.workspace.as_deref())
+                    .or(state.workspace_root.as_deref());
+                let labels = instruction_labels(&instruction.files, workspace);
+                let label = if labels.is_empty() {
+                    "AGENTS.md / CLAUDE.md".to_owned()
+                } else {
+                    labels.join(" / ")
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("Injected {label}"),
+                    theme.reasoning,
+                )));
                 lines.push(Line::from(""));
             }
             Item::Tool(tool) => lines.extend(tool_card_lines(tool, theme)),

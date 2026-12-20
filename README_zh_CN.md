@@ -150,6 +150,14 @@ agent:
     allow_fallback: true          # 摘要失败时允许确定性兜底
     summary_profile: ""           # 空 = 使用确定性摘要器
 
+  instructions:
+    enabled: true                 # 激活会话时加载 AGENTS.md / CLAUDE.md 基线
+    max_bytes: 65536              # 单链字节预算；默认及上限 64 KiB
+    max_source_bytes: 1048576     # 单个源文件上限；超出则跳过
+    project_root_markers: [.git]  # 最近的包含该标记的祖先目录即项目根
+    instruction_file_candidates: [AGENTS.md, CLAUDE.md]
+    local_instruction_file_candidates: [AGENTS.local.md, CLAUDE.local.md]
+
   tools:
     approval: ask                 # ask | allow | deny
     auto_approve: []              # approval=ask 时免审批的工具名
@@ -264,6 +272,32 @@ profile 会作为配置错误拒绝。`summary_input_ratio` 把单次摘要调�
 客户端提供 `/compact`（立即压缩）、`/compactions`（查看压缩历史与摘要）和
 `/compactions undo [request_id]`（删除最新压缩记录）；撤销不会恢复已裁剪的
 工具输出，也不会改写已经生成的回复。
+
+### 工作区指令
+
+`agent.instructions` 默认开启。会话（包括子代理会话）激活时，宿主会读取
+`AGENTS.md` / `CLAUDE.md` 指令，并以带来源标记的 user 消息注入对话。来源包括：
+
+- 用户全局：`~/.linteum/AGENTS.md` 和 `~/.agents/AGENTS.md`（可用
+  `LINTEUM_HOME`、`LINTEUM_AGENTS_HOME` 覆盖根目录）；
+- 项目链：从最近的包含 `project_root_markers`（默认 `.git`）的祖先目录一直到
+  会话工作区，逐层读取 `instruction_file_candidates`（`AGENTS.md`、`CLAUDE.md`）
+  以及 `local_instruction_file_candidates`（`AGENTS.local.md`、
+  `CLAUDE.local.md`）。
+
+工作区根目录的指令归属基线批次；子目录指令单独成批，只有在成功的 `read_file`、
+`write_file` 或 `edit_file` 触达该目录（或该作用域已经生效）时才会加载，并单独
+计算预算。
+
+`max_bytes` 是每条链、每个批次的字节预算，默认值和硬上限都是 64 KiB
+（`0 < max_bytes <= 65536`）。批次装不下时会按单条消息上限拆成多条连续消息，
+不会直接截断；链预算本身超出时，先省略或截断较宽泛的指令并给出提示，以保留更
+具体的指令。单个源文件超过 `max_source_bytes`（默认 1 MiB）会被跳过。候选文件名
+和项目根标记必须是纯名称，不能包含路径分隔符。
+
+文件工具成功调用后会根据触达目录重新核对指令并发布替换或移除通知；候选组读取
+失败按整体跳过处理，警告不会导致工具失败。回放从不读取工作区文件；实时激活会
+核对磁盘状态，与当前可见指令不一致时可能发布替换基线或移除通知。
 
 ### 能力插件
 

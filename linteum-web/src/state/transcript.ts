@@ -51,6 +51,41 @@ function cap(items: TranscriptItem[]): TranscriptItem[] {
   return items.slice(items.length - MAX_TRANSCRIPT_ITEMS);
 }
 
+function isInstructionNotice(item: TranscriptItem): boolean {
+  return item.kind === "notice" && item.noticeKind === "instructions_injected";
+}
+
+function trailingInstructionNotices(items: TranscriptItem[]): {
+  before: TranscriptItem[];
+  notices: TranscriptItem[];
+} {
+  let start = items.length;
+  while (start > 0 && isInstructionNotice(items[start - 1])) start -= 1;
+  return { before: items.slice(0, start), notices: items.slice(start) };
+}
+
+function isBetweenTurns(items: TranscriptItem[]): boolean {
+  if (items.length === 0) return false;
+  const last = items[items.length - 1];
+  return last.kind === "assistant" && !last.streaming;
+}
+
+/**
+ * Hide instruction notices that arrived between turns (for example on
+ * session resume) until the next user message consumes them. Also hide the
+ * initial baseline notice before the first user message.
+ */
+export function displayedTranscript(items: TranscriptItem[]): TranscriptItem[] {
+  if (!items.some((item) => item.kind === "user")) {
+    return items.filter((item) => !isInstructionNotice(item));
+  }
+  const { before, notices } = trailingInstructionNotices(items);
+  if (notices.length > 0 && isBetweenTurns(before)) {
+    return before;
+  }
+  return items;
+}
+
 export function appendUser(items: TranscriptItem[], frame: UserFrame): TranscriptItem[] {
   if (!frame.text && !frame.clientMessageId) return items;
   const item: UserItem = {
@@ -61,6 +96,20 @@ export function appendUser(items: TranscriptItem[], frame: UserFrame): Transcrip
     eventId: frame.eventId,
     traceId: frame.traceId,
   };
+  // Baseline instructions are injected when the session opens, before any user
+  // message. Show them after the first user message so the transcript reads
+  // user -> injection -> assistant rather than injection sitting above the
+  // conversation.
+  if (items.length > 0 && items.every(isInstructionNotice)) {
+    return cap([item, ...items]);
+  }
+  // An instruction notice can arrive while idle between turns (e.g. session
+  // resume detected changed files). Hold it until the next user message so it
+  // reads as part of that turn instead of trailing the previous answer.
+  const { before, notices } = trailingInstructionNotices(items);
+  if (notices.length > 0 && isBetweenTurns(before)) {
+    return cap([...before, item, ...notices]);
+  }
   return cap([...items, item]);
 }
 
@@ -588,14 +637,25 @@ export function latestTerminalCompaction(
   return null;
 }
 
-export function appendNotice(items: TranscriptItem[], frame: NoticeFrame): TranscriptItem[] {
-  const item: NoticeItem = {
+export function noticeItem(frame: NoticeFrame): NoticeItem {
+  return {
     ...base(frame, `notice-${frame.seq}-${frame.ordinal}-${frame.noticeKind}`),
     kind: "notice",
     noticeKind: frame.noticeKind,
     payload: frame.payload,
   };
-  return cap([...items, item]);
+}
+
+export function appendNotice(items: TranscriptItem[], frame: NoticeFrame): TranscriptItem[] {
+  return cap([...items, noticeItem(frame)]);
+}
+
+export function appendPendingInstructionNotices(
+  items: TranscriptItem[],
+  pending: readonly NoticeItem[] | undefined,
+): TranscriptItem[] {
+  if (!pending || pending.length === 0) return items;
+  return cap([...items, ...pending]);
 }
 
 export function appendError(items: TranscriptItem[], frame: ErrorFrame): TranscriptItem[] {

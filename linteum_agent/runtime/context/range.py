@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Optional, Sequence
 
+from ..instructions.payload import is_instruction_message
+
 
 # ── selection (spec §8.5) ──────────────────────────────────────────────────
 def pair_table(messages: Sequence[dict]) -> Optional[dict]:
@@ -74,7 +76,11 @@ def _boundary_kind(message: dict) -> str:
     if not isinstance(message, dict):
         return "other"
     role = message.get("role")
-    if role == "user" and not message.get("background_notification"):
+    if (
+        role == "user"
+        and not message.get("background_notification")
+        and not is_instruction_message(message)
+    ):
         return "human_user"
     if role == "assistant":
         return "assistant_step"

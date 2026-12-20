@@ -39,6 +39,7 @@ from .schema import (
 SECTION_TITLES: dict[str, str] = {
     "agent.profiles": "模型 Profiles",
     "agent.context": "上下文",
+    "agent.instructions": "上下文指令",
     "agent.tools": "工具与审批",
     "agent.background": "后台任务 (Async ReAct)",
     "agent.skills": "Skills",
@@ -66,6 +67,7 @@ SECTION_TITLES: dict[str, str] = {
 SECTION_ORDER: tuple[str, ...] = (
     "agent.profiles",
     "agent.context",
+    "agent.instructions",
     "agent.tools",
     "agent.background",
     "agent.skills",
@@ -94,6 +96,7 @@ SECTION_ORDER: tuple[str, ...] = (
 SECTION_TITLES_I18N: dict[str, dict[str, str]] = {
     "agent.profiles": {"en": "Model Profiles"},
     "agent.context": {"en": "Context"},
+    "agent.instructions": {"en": "Workspace Instructions"},
     "agent.tools": {"en": "Tools & Approval"},
     "agent.background": {"en": "Background Tasks"},
     "agent.skills": {"en": "Skills"},
@@ -125,6 +128,24 @@ FIELD_I18N: dict[str, dict[str, dict[str, str]]] = {
             "title": "Context budget (tokens)",
             "description": "Maximum context tokens kept for a request.",
         },
+    },
+    "agent.instructions.enabled": {
+        "en": {"title": "Enable workspace instructions"},
+    },
+    "agent.instructions.max_bytes": {
+        "en": {"title": "Per-chain byte budget"},
+    },
+    "agent.instructions.max_source_bytes": {
+        "en": {"title": "Max bytes per source file"},
+    },
+    "agent.instructions.project_root_markers": {
+        "en": {"title": "Project root markers"},
+    },
+    "agent.instructions.instruction_file_candidates": {
+        "en": {"title": "Instruction file candidates"},
+    },
+    "agent.instructions.local_instruction_file_candidates": {
+        "en": {"title": "Local instruction file candidates"},
     },
 }
 
@@ -310,6 +331,38 @@ FIELD_META: dict[str, dict[str, Any]] = {
     "agent.context.summary_profile": {
         "title": "摘要模型 Profile",
         "type": "str",
+    },
+    # -- agent.instructions ---------------------------------------------
+    "agent.instructions.enabled": {
+        "title": "启用工作区指令",
+        "type": "bool",
+        "description": "激活会话时读取 AGENTS.md / CLAUDE.md 并注入基线消息。",
+    },
+    "agent.instructions.max_bytes": {
+        "title": "单链指令预算（字节）",
+        "type": "int",
+        "minimum": 1,
+        "maximum": 64 * 1024,
+    },
+    "agent.instructions.max_source_bytes": {
+        "title": "单文件读取上限（字节）",
+        "type": "int",
+        "minimum": 1,
+    },
+    "agent.instructions.project_root_markers": {
+        "title": "项目根标记",
+        "type": "list",
+        "item_type": "str",
+    },
+    "agent.instructions.instruction_file_candidates": {
+        "title": "指令文件名候选",
+        "type": "list",
+        "item_type": "str",
+    },
+    "agent.instructions.local_instruction_file_candidates": {
+        "title": "本地叠加指令文件名",
+        "type": "list",
+        "item_type": "str",
     },
     # -- agent.tools ----------------------------------------------------
     "agent.tools.approval": {

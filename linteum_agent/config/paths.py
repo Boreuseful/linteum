@@ -20,6 +20,10 @@ DEFAULT_CONFIG_FILENAME = "config.yaml"
 CONFIG_PATH_ENV = "LINTEUM_CONFIG"
 #: Environment variable that overrides the user state directory.
 HOME_ENV = "LINTEUM_HOME"
+#: User-global instruction agents directory name under ``$HOME``.
+AGENTS_DIRNAME = ".agents"
+#: Environment variable that overrides the shared agents home.
+AGENTS_HOME_ENV = "LINTEUM_AGENTS_HOME"
 
 
 def linteum_home() -> Path:
@@ -28,6 +32,14 @@ def linteum_home() -> Path:
     if override and override.strip():
         return Path(override).expanduser()
     return Path.home() / AGENT_DIRNAME
+
+
+def linteum_agents_home() -> Path:
+    """Return the shared user-global instructions root (``~/.agents`` default)."""
+    override = os.environ.get(AGENTS_HOME_ENV)
+    if override and override.strip():
+        return Path(override).expanduser()
+    return Path.home() / AGENTS_DIRNAME
 
 
 def default_config_path() -> Path:
@@ -40,9 +52,12 @@ def default_config_path() -> Path:
 
 __all__ = [
     "AGENT_DIRNAME",
+    "AGENTS_DIRNAME",
+    "AGENTS_HOME_ENV",
     "CONFIG_PATH_ENV",
     "DEFAULT_CONFIG_FILENAME",
     "HOME_ENV",
     "default_config_path",
+    "linteum_agents_home",
     "linteum_home",
 ]
