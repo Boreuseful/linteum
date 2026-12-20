@@ -92,6 +92,7 @@ impl ScrollState {
 pub enum Item {
     User(UserItem),
     Assistant(AssistantItem),
+    Instruction(InstructionItem),
     Tool(ToolCard),
     Approval(ApprovalCard),
     Compaction(CompactionCard),
@@ -103,6 +104,12 @@ pub enum Item {
 pub struct UserItem {
     pub client_message_id: Option<String>,
     pub text: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct InstructionItem {
+    /// Raw display paths reported by the gateway notice.
+    pub files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
