@@ -27,7 +27,7 @@ from ...bus.event import Event
 from ..errors import ErrorSource, error_info
 from ...bus.scheduler.cancel import Cancelled
 from .accumulator import StreamAccumulator
-from .cache import LlmCache, request_hash
+from .cache import LlmCache, request_cache_key
 from .canonical import CanonicalError, LlmRequest, ReasoningDelta, TextDelta
 from .errors import AdapterProtocolError, code_for, policy_for
 
@@ -199,7 +199,13 @@ class LLMExecutor:
 
     async def _stream_once(self, ev, adapter, model, req, provider):
         capability = adapter.capabilities(model)
-        key = request_hash(req, adapter, model)
+        key = request_cache_key(
+            req,
+            adapter,
+            model,
+            session_id=ev.session_id,
+            request_event_id=ev.id,
+        )
         cached = self.cache.get(key) if self.cache is not None else None
         acc = StreamAccumulator(
             adapter=adapter, model=model, reasoning_policy=capability.reasoning_history_policy

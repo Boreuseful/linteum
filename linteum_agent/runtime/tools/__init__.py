@@ -8,7 +8,7 @@ Public surface:
 * :mod:`linteum_agent.runtime.tools.runtime` — :class:`ToolRuntime`, the only ``tool.call.requested``
   subscriber and the only publisher of ``tool.call.*``.
 * :mod:`linteum_agent.runtime.tools.sandbox` — :class:`Sandbox` and the L0/L1/L2 backends.
-* :mod:`linteum_agent.runtime.tools.results` — :class:`ResultStore` (per-``call_id`` idempotency).
+* :mod:`linteum_agent.runtime.tools.results` — :class:`ResultStore` (per-event idempotency).
 * :mod:`linteum_agent.runtime.tools.approval` — :class:`ApprovalGate` (human-in-the-loop).
 * :mod:`linteum_agent.runtime.tools.mcp_bridge` — :class:`McpBridge` (remote MCP tools).
 * :mod:`linteum_agent.runtime.tools.workspace` — :class:`Workspace` + ``make_file_tools`` (confined file tools).
@@ -40,6 +40,7 @@ from .results import (
     NullResultStore,
     ResultStore,
     SqliteResultStore,
+    tool_result_key,
 )
 from .runtime import DEFAULT_INLINE_LIMIT, ToolRuntime
 from .sandbox import (
@@ -84,6 +85,7 @@ __all__ = [
     "InMemoryResultStore",
     "NullResultStore",
     "SqliteResultStore",
+    "tool_result_key",
     # approval
     "ApprovalGate",
     "redact",
