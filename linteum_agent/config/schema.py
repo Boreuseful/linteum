@@ -161,6 +161,17 @@ class ToolSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageSettings:
+    """Phase-1 image input policy (tool ``read_image``)."""
+
+    enabled: bool = False
+    max_bytes: int = 4 * 1024 * 1024
+    max_pixels: int = 16_777_216
+    max_side: int = 8192
+    max_images_per_tool_result: int = 8
+
+
+@dataclass(frozen=True, slots=True)
 class SkillsSettings:
     """Third-party skill discovery and progressive-disclosure limits.
 
@@ -366,6 +377,7 @@ class AgentSettings:
     context: ContextSettings = field(default_factory=ContextSettings)
     instructions: InstructionSettings = field(default_factory=InstructionSettings)
     tools: ToolSettings = field(default_factory=ToolSettings)
+    images: ImageSettings = field(default_factory=ImageSettings)
     skills: SkillsSettings = field(default_factory=SkillsSettings)
     subagents: SubagentSettings = field(default_factory=SubagentSettings)
     background: BackgroundSettings = field(default_factory=BackgroundSettings)
@@ -1037,6 +1049,13 @@ def validate_config(
                    "must be a non-empty string")
     if config.agent.tools.bash_timeout <= 0:
         _issue(issues, "agent.tools.bash_timeout", "E_CONFIG_RANGE", "must be > 0")
+
+    # -- agent.images ---------------------------------------------------
+    images = config.agent.images
+    for name in ("max_bytes", "max_pixels", "max_side", "max_images_per_tool_result"):
+        value = getattr(images, name)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            _issue(issues, f"agent.images.{name}", "E_CONFIG_RANGE", "must be > 0")
 
     # -- agent.skills ---------------------------------------------------
     skills = config.agent.skills

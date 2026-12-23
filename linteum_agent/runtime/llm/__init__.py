@@ -30,6 +30,7 @@ from .adapters import (
 from .breaker import ProviderCircuitBreaker
 from .cache import LlmCache, request_cache_key, request_hash
 from .canonical import (
+    IMAGE_TOKEN_ESTIMATE,
     CanonicalError,
     Capabilities,
     Cost,
@@ -53,6 +54,7 @@ from .canonical import (
     ToolCallStart,
     Usage,
     UsageDelta,
+    estimate_image_tokens,
     estimate_tokens,
 )
 from .config import PROVIDER_DEFAULTS, LLMConfig, OpenAIMode, validate_config
@@ -75,6 +77,7 @@ from . import testing
 
 __all__ = [
     # canonical types
+    "IMAGE_TOKEN_ESTIMATE",
     "CanonicalError",
     "Capabilities",
     "Cost",
@@ -98,6 +101,7 @@ __all__ = [
     "MetaDelta",
     "FinishDelta",
     "UsageDelta",
+    "estimate_image_tokens",
     "estimate_tokens",
     # config
     "LLMConfig",

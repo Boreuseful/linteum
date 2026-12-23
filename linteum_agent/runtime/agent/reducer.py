@@ -925,14 +925,18 @@ class Agent:
             return
         self.state.observe(ev)
         failed = not ev.payload.get("ok", True)
-        output = ev.payload.get("output")
-        if output is None:
-            output = ev.payload.get("error", "")
-        content = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
-        if failed and ev.payload.get("safety"):        # safety policy blocked this call
-            info = ev.payload.get("error_info") or {}
-            kind = (info.get("context") or {}).get("kind", "policy")
-            content = f"[blocked by safety policy: {kind}] {content}"
+        raw_content = ev.payload.get("content")
+        if isinstance(raw_content, list) and raw_content:
+            content = list(raw_content)
+        else:
+            output = ev.payload.get("output")
+            if output is None:
+                output = ev.payload.get("error", "")
+            content = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
+            if failed and ev.payload.get("safety"):        # safety policy blocked this call
+                info = ev.payload.get("error_info") or {}
+                kind = (info.get("context") or {}).get("kind", "policy")
+                content = f"[blocked by safety policy: {kind}] {content}"
         message = {"role": "tool", "tool_call_id": call_id, "content": content}
         if ev.payload.get("output_ref") is not None:
             message["output_ref"] = ev.payload["output_ref"]

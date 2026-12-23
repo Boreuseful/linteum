@@ -62,6 +62,13 @@ class ErrorCode(str, Enum):
     E_SANDBOX = "E_SANDBOX"
     E_BUDGET = "E_BUDGET"
     E_SAFETY = "E_SAFETY"
+    # -- image content in tool results / LLM requests (Phase 1) --
+    E_IMAGE_UNSUPPORTED = "E_IMAGE_UNSUPPORTED"
+    E_IMAGE_INVALID = "E_IMAGE_INVALID"
+    E_IMAGE_TOO_LARGE = "E_IMAGE_TOO_LARGE"
+    E_IMAGE_UNAVAILABLE = "E_IMAGE_UNAVAILABLE"
+    E_TOOL_RESULT_INVALID = "E_TOOL_RESULT_INVALID"
+    E_TOOL_RESULT_TOO_LARGE = "E_TOOL_RESULT_TOO_LARGE"
     # -- skills (produced by the runtime/skills tool layer) --
     E_SKILL_NOT_FOUND = "E_SKILL_NOT_FOUND"
     E_SKILL_RESOURCE_NOT_FOUND = "E_SKILL_RESOURCE_NOT_FOUND"

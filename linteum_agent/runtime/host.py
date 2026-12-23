@@ -74,6 +74,7 @@ from .context import (
 from .interrupt import InterruptController
 from .instructions import has_baseline_instructions, load_baseline_message
 from .instructions.service import InstructionService
+from .images import ImageAttachmentService
 from .llm.adapters import create_adapter
 from .llm.executor import LLMExecutor
 from .llm.registry import (
@@ -134,6 +135,7 @@ from .tools.registry import ToolRegistry
 from .tools.results import InMemoryResultStore
 from .tools.runtime import DEFAULT_INLINE_LIMIT, ToolRuntime
 from .tools.sandbox import Sandbox
+from .tools.images import make_image_tools
 from .tools.workspace import (
     Workspace,
     WorkspaceRegistry,
@@ -240,6 +242,9 @@ def profile_digest(profile: str, llm) -> str:
         "reasoning_effort": llm.reasoning_effort,
         "thinking": llm.thinking,
     }
+    modalities = getattr(llm, "input_modalities", ())
+    if modalities:
+        payload["input_modalities"] = list(modalities)
     blob = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
     return "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -333,6 +338,10 @@ class AgentHost:
             coalesce_window_ms=cfg.gateway.delta.coalesce_window_ms,
         )
 
+        # -- image attachment service (Phase 1) ------------------------------
+        self.image_service = None
+        self._configure_images(cfg)
+
         # -- observability sidecar (§48) ------------------------------------
         # The run log is a bus observer, so it must be attached before the
         # dispatch loop starts.  It degrades to stderr if the configured path
@@ -378,6 +387,7 @@ class AgentHost:
 
         self.executor = LLMExecutor(
             self.bus, self.router, cancel=self.cancel_registry, hooks=self.plugins,
+            images=self.image_service,
         )
         self.results = result_store if result_store is not None else InMemoryResultStore()
         self.sandbox = sandbox if sandbox is not None else Sandbox()
@@ -417,6 +427,7 @@ class AgentHost:
             auto_approve=cfg.agent.tools.auto_approve,
             max_background_timeout=cfg.agent.background.max_timeout_s,
             after_tool_success=self.instruction_service.after_tool_success,
+            max_images_per_tool_result=cfg.agent.images.max_images_per_tool_result,
         )
         if cfg.agent.background.enabled or cfg.agent.subagents.force_background:
             self._ensure_background_manager(cfg)
@@ -449,6 +460,31 @@ class AgentHost:
         self._closed = False
 
     # -- configuration ------------------------------------------------------
+    def _configure_images(self, cfg: AppConfig) -> ImageAttachmentService:
+        """Create or update the shared image attachment service in place."""
+        settings = cfg.agent.images
+        service = getattr(self, "image_service", None)
+        if service is None:
+            service = ImageAttachmentService(self.storage.artifacts, settings)
+            self.image_service = service
+        else:
+            service.artifacts = self.storage.artifacts
+            service.max_bytes = int(settings.max_bytes)
+            service.max_pixels = int(settings.max_pixels)
+            service.max_side = int(settings.max_side)
+            service.max_images_per_tool_result = int(
+                settings.max_images_per_tool_result
+            )
+        executor = getattr(self, "executor", None)
+        if executor is not None:
+            executor.images = service
+        runtime = getattr(self, "tool_runtime", None)
+        if runtime is not None:
+            runtime.max_images_per_tool_result = int(
+                settings.max_images_per_tool_result
+            )
+        return service
+
     def _current_config(self) -> AppConfig:
         if self.config_service is not None:
             return self.config_service.effective(strict=False).config
@@ -556,6 +592,8 @@ class AgentHost:
 
         Returns True when the registry/router was actually rebuilt.
         """
+        if hasattr(self, "storage"):
+            self._configure_images(cfg)
         configs = self._adapter_configs(cfg)
         signature = self._llm_adapter_signature(cfg)
         if signature == self._llm_signature:
@@ -571,6 +609,11 @@ class AgentHost:
         for key, llm in configs.items():
             injected = self._injected_adapters.get(llm.provider)
             if injected is not None:
+                apply_modalities = getattr(
+                    injected, "apply_input_modalities", None,
+                )
+                if callable(apply_modalities):
+                    apply_modalities(getattr(llm, "input_modalities", ()))
                 registry.register(injected, key=key)
                 continue
             try:
@@ -823,6 +866,7 @@ class AgentHost:
         """Host-owned tool names a plugin may never provide (§5.6)."""
         return frozenset({
             "read_file", "write_file", "edit_file", "list_dir", "bash",
+            "read_image",
             "load_skill", "read_skill_resource",
             cfg.agent.subagents.tool_name,
             # Async ReAct reserved wrapper names (§5.5): plugins may never
@@ -832,11 +876,52 @@ class AgentHost:
 
     def _base_tools(self, workspace: Workspace) -> list:
         cfg = self._tool_factory_cfg
-        return [
+        specs = [
             *make_file_tools(workspace),
             make_bash_tool(workspace, timeout=cfg.agent.tools.bash_timeout),
-            *self.plugins.tool_specs(),
         ]
+        if (
+            cfg.agent.images.enabled
+            and self.image_service is not None
+            and self.image_service.available
+        ):
+            specs.extend(make_image_tools(
+                workspace,
+                self.image_service,
+                cfg.agent.images,
+                self._image_route_gate,
+            ))
+        specs.extend(self.plugins.tool_specs())
+        return specs
+
+    def _image_route_gate(self, session_id: str) -> bool:
+        """True only when the session's effective exact route declares image input."""
+        try:
+            pinned = self.router.pinned(session_id)
+            if pinned is not None:
+                adapter_key, model = pinned
+            else:
+                cfg = self._current_config()
+                handle = self._handles.get(session_id)
+                profile = (
+                    handle.profile
+                    if handle is not None and handle.profile
+                    else cfg.agent.default_profile
+                )
+                try:
+                    llm = cfg.agent.profile(profile)
+                except ConfigError:
+                    return False
+                adapter_key = profile_adapter_key(profile)
+                model = llm.model
+            if not self.llm_registry.has(adapter_key):
+                return False
+            adapter = self.llm_registry.get(adapter_key)
+            capabilities = adapter.capabilities(model)
+            modalities = getattr(capabilities, "input_modalities", None)
+            return modalities is not None and "image" in modalities
+        except Exception:  # noqa: BLE001 - a broken route is simply unsupported
+            return False
 
     # -- async ReAct assembly (§5.5 / §14) ---------------------------------
     def _background_targets(
@@ -2644,14 +2729,24 @@ class AgentHost:
             # from ``_make_tools`` would bypass the parent's mode selection.
             # Builtin file/bash specs are re-bound to the child workspace so a
             # read-only child still cannot write through the parent's closure.
-            child_builtins = {
-                spec.name: spec for spec in (
-                    *make_file_tools(workspace),
-                    make_bash_tool(
-                        workspace, timeout=cfg.agent.tools.bash_timeout,
-                    ),
-                )
-            }
+            child_specs = [
+                *make_file_tools(workspace),
+                make_bash_tool(
+                    workspace, timeout=cfg.agent.tools.bash_timeout,
+                ),
+            ]
+            if (
+                cfg.agent.images.enabled
+                and self.image_service is not None
+                and self.image_service.available
+            ):
+                child_specs.extend(make_image_tools(
+                    workspace,
+                    self.image_service,
+                    cfg.agent.images,
+                    self._image_route_gate,
+                ))
+            child_builtins = {spec.name: spec for spec in child_specs}
             parent_registry = parent.registry
             available = {}
             for name in parent_registry.names():

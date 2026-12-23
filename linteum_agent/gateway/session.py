@@ -1228,6 +1228,18 @@ class SessionGateway:
                     fitted["truncated"] = True
                     return fitted, True
         content = fitted.get("content", "")
+        if isinstance(content, list):
+            fitted, fitted_ok = SessionGateway._fit_content_list(
+                fitted, content, budget,
+            )
+            if not fitted_ok:
+                fitted = {
+                    "role": str(message.get("role") or "user"),
+                    "content": "",
+                    "truncated": True,
+                }
+            fitted["truncated"] = True
+            return fitted, True
         if isinstance(content, str):
             lo, hi = 0, len(content)
             while lo < hi:
@@ -1246,6 +1258,70 @@ class SessionGateway:
             }
         fitted["truncated"] = True
         return fitted, True
+
+    @staticmethod
+    def _fit_content_list(fitted: dict, content: list, budget: int) -> tuple[dict, bool]:
+        """Keep image refs as short placeholders and truncate text blocks."""
+        compact: list = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "image":
+                ref = part.get("ref")
+                compact.append({
+                    "type": "image",
+                    "ref": ref if isinstance(ref, str) else "",
+                })
+            elif isinstance(part, dict) and part.get("type") == "text" \
+                    and isinstance(part.get("text"), str):
+                compact.append({"type": "text", "text": part["text"]})
+            else:
+                compact.append(part)
+        candidate = dict(fitted)
+        candidate["content"] = compact
+        if len(encode(candidate).encode("utf-8")) <= budget:
+            return candidate, True
+        text_total = sum(
+            len(part["text"]) for part in compact
+            if isinstance(part, dict) and part.get("type") == "text"
+        )
+
+        def build(limit: int) -> list:
+            remaining = limit
+            built: list = []
+            for part in compact:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    text = part["text"]
+                    kept = text[:min(len(text), remaining)]
+                    remaining -= len(kept)
+                    built.append({"type": "text", "text": kept})
+                else:
+                    built.append(part)
+            return built
+
+        low, high = 0, text_total
+        best = None
+        while low <= high:
+            mid = (low + high) // 2
+            trial = dict(fitted)
+            trial["content"] = build(mid)
+            if len(encode(trial).encode("utf-8")) <= budget:
+                best = trial
+                low = mid + 1
+            else:
+                high = mid - 1
+        if best is not None:
+            return best, True
+        # Even zero text does not fit: shrink the image placeholders too.
+        minimal = [
+            part for part in compact
+            if isinstance(part, dict) and part.get("type") == "image"
+        ]
+        while minimal:
+            trial = dict(fitted)
+            trial["content"] = minimal
+            if len(encode(trial).encode("utf-8")) <= budget:
+                return trial, True
+            minimal = minimal[:-1]
+        return fitted, False
 
     @staticmethod
     def _schema_name(schema) -> Optional[str]:

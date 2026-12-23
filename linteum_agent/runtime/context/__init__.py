@@ -4,7 +4,7 @@ The public surface is identical to the former ``runtime/context.py`` module, so
 internal callers can keep importing from ``linteum_agent.runtime.context``.
 """
 
-from ..llm.canonical import estimate_tokens
+from ..llm.canonical import IMAGE_TOKEN_ESTIMATE, estimate_image_tokens, estimate_tokens
 from .frame import (
     CHECKPOINT_FRAMES,
     CHECKPOINT_VERSION,
@@ -60,6 +60,7 @@ from .range import pair_table, range_balanced, tail_starts_with_tool
 
 __all__ = [
     "CHECKPOINT_FRAMES",
+    "IMAGE_TOKEN_ESTIMATE",
     "CHECKPOINT_VERSION",
     "COMPACTION_REASONS",
     "COMPACTION_STABILITIES",
@@ -88,6 +89,7 @@ __all__ = [
     "decide",
     "digest_messages",
     "estimate_content_tokens",
+    "estimate_image_tokens",
     "estimate_message_tokens",
     "estimate_messages_tokens",
     "estimate_plan_tokens",

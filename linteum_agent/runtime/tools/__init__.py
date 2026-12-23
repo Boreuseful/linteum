@@ -41,6 +41,7 @@ from .results import (
     ResultStore,
     SqliteResultStore,
     tool_result_key,
+    ToolContent,
 )
 from .runtime import DEFAULT_INLINE_LIMIT, ToolRuntime
 from .sandbox import (
@@ -60,6 +61,18 @@ from .workspace import (
     make_file_tools,
 )
 from . import testing
+
+
+def __getattr__(name: str):
+    # Lazy: importing the image tool eagerly here would run while
+    # ``runtime.images.errors`` is still importing ``runtime.tools.errors``.
+    if name == "make_image_tools":
+        from .images import make_image_tools
+
+        globals()[name] = make_image_tools
+        return make_image_tools
+    raise AttributeError(name)
+
 
 __all__ = [
     # spec / decorator / registry
@@ -86,6 +99,7 @@ __all__ = [
     "NullResultStore",
     "SqliteResultStore",
     "tool_result_key",
+    "ToolContent",
     # approval
     "ApprovalGate",
     "redact",
@@ -114,6 +128,7 @@ __all__ = [
     "WorkspaceToolRegistries",
     "make_file_tools",
     "make_bash_tool",
+    "make_image_tools",
     # offline testing helpers
     "testing",
 ]

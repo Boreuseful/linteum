@@ -17,7 +17,17 @@ from __future__ import annotations
 
 from typing import AsyncIterator, Optional
 
-from .base import BaseAdapter, field, function_of, to_openai_message, to_responses_input
+from .base import (
+    BaseAdapter,
+    _image_parts,
+    ensure_images_hydrated,
+    field,
+    function_of,
+    make_openai_image_message,
+    make_responses_image_item,
+    to_openai_message,
+    to_responses_input,
+)
 from ..errors import LLMError
 from ..canonical import (
     Capabilities,
@@ -197,9 +207,32 @@ class OpenAIAdapter(BaseAdapter):
         return self._chat_body(req, cap)
 
     def _chat_body(self, req: LlmRequest, cap: Capabilities) -> tuple:
+        messages: list = []
+        pending_images: list = []
+        for message in req.messages:
+            if message.role == "tool" and not cap.tool_result_images:
+                pending_images.extend(_image_parts(message))
+                messages.append(to_openai_message(
+                    message, image_data=req.image_data,
+                    tool_result_images=False,
+                ))
+                continue
+            if pending_images:
+                messages.append(make_openai_image_message(
+                    pending_images, req.image_data,
+                ))
+                pending_images = []
+            messages.append(to_openai_message(
+                message, image_data=req.image_data,
+                tool_result_images=cap.tool_result_images,
+            ))
+        if pending_images:
+            messages.append(make_openai_image_message(
+                pending_images, req.image_data,
+            ))
         body: dict = {
             "model": self._model_id(req.model),
-            "messages": [to_openai_message(m) for m in req.messages],
+            "messages": messages,
             "stream": req.stream,
         }
         max_tokens = self._max_tokens(req)          # request value, else config default
@@ -216,9 +249,32 @@ class OpenAIAdapter(BaseAdapter):
         return body, self._apply_sampling(body, req)
 
     def _responses_body(self, req: LlmRequest, cap: Capabilities) -> tuple:
+        items: list = []
+        pending_images: list = []
+        for message in req.messages:
+            if message.role == "tool" and not cap.tool_result_images:
+                pending_images.extend(_image_parts(message))
+                items.extend(to_responses_input(
+                    message, image_data=req.image_data,
+                    tool_result_images=False,
+                ))
+                continue
+            if pending_images:
+                items.append(make_responses_image_item(
+                    pending_images, req.image_data,
+                ))
+                pending_images = []
+            items.extend(to_responses_input(
+                message, image_data=req.image_data,
+                tool_result_images=cap.tool_result_images,
+            ))
+        if pending_images:
+            items.append(make_responses_image_item(
+                pending_images, req.image_data,
+            ))
         body: dict = {
             "model": self._model_id(req.model),
-            "input": [item for m in req.messages for item in to_responses_input(m)],
+            "input": items,
             "stream": req.stream,
         }
         max_tokens = self._max_tokens(req)          # request value, else config default
@@ -239,6 +295,7 @@ class OpenAIAdapter(BaseAdapter):
         # iterate it (P2's LLMSummarizer is the non-streaming caller).
         if not req.stream:
             req = req.replace(stream=True)
+        ensure_images_hydrated(req)
         body, _ = self.build_body(req)
         if self.mode == "responses":
             gen = self._astream_responses(req, body)
