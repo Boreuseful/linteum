@@ -28,7 +28,7 @@ from .adapters import (
     to_responses_input,
 )
 from .breaker import ProviderCircuitBreaker
-from .cache import LlmCache, request_hash
+from .cache import LlmCache, request_cache_key, request_hash
 from .canonical import (
     CanonicalError,
     Capabilities,
@@ -122,6 +122,7 @@ __all__ = [
     "LlmRouter",
     "ProviderCircuitBreaker",
     "LlmCache",
+    "request_cache_key",
     "request_hash",
     "cost_for",
     "PRICING_VERSION",

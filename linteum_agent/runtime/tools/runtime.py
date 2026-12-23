@@ -13,7 +13,8 @@ that is stateful and impure about executing a tool:
 * **concurrency + timeout** — per-tool semaphore (§21) and
   ``asyncio.timeout(spec.timeout)`` (Checklist #6);
 * **idempotency** — consult / record the :class:`~linteum_agent.runtime.tools.results.ResultStore`
-  by ``call_id`` before running a side effect (Checklist #8);
+  by the triggering ``tool.call.requested`` event identity before running a
+  side effect (Checklist #8);
 * **externalisation** — tool output over ``inline_limit`` becomes an ``art:``
   reference so ``messages`` never blows the ``INLINE_LIMIT`` (§22 / I15);
 * **error-as-data** — every failure (P4) becomes ``tool.call.completed`` /
@@ -51,6 +52,7 @@ from .errors import (
     UnknownTool,
     ValidationError,
 )
+from .results import tool_result_key
 
 #: Tool output larger than this is externalised to an artifact (§22, default 8 KB).
 DEFAULT_INLINE_LIMIT = 8 * 1024
@@ -425,7 +427,8 @@ class ToolRuntime:
             if self.max_background_timeout > 0:
                 timeout = min(timeout, self.max_background_timeout)
         try:
-            cached = await self.results.get(call_id)          # idempotency: check first
+            result_key = tool_result_key(ev.session_id, ev.id)
+            cached = await self.results.get(result_key)       # idempotency: check first
             if cached is not None:
                 await self._finish(ev, call_id, dict(cached), dedup=True)
                 return
@@ -530,7 +533,9 @@ class ToolRuntime:
                     "output_ref": art.ref,
                     "output_tokens": self._estimate_tokens(text),
                 }
-            await self.results.put(call_id, result)           # idempotency: record after
+            await self.results.put(
+                tool_result_key(ev.session_id, ev.id), result
+            )                                                 # idempotency: record after
 
         etype = "tool.call.completed" if ok else "tool.call.failed"
         payload = {
