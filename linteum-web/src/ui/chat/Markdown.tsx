@@ -165,7 +165,8 @@ const COMPONENTS: Components = {
  * Markdown is rendered without raw HTML (`rehype-raw` is deliberately absent),
  * so model output cannot inject elements. Links open outside the app.
  *
- * Math is parsed from `$...$` / `$$...$$` and rendered by KaTeX. Mermaid fences
+ * Math is parsed from `$...$` / `$$...$$` (and LaTeX `\(...\)` / `\[...\]`
+ * delimiters normalized to dollar math) and rendered by KaTeX. Mermaid fences
  * are rendered client-side once their closing fence arrives; before that the
  * source is shown, because partially streamed diagrams are usually invalid.
  *

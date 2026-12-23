@@ -59,6 +59,77 @@ describe("Markdown", () => {
     expect(html).not.toContain("katex-display");
   });
 
+  it("renders LaTeX \\[...\\] display math with KaTeX", () => {
+    const html = renderToStaticMarkup(
+      <Markdown
+        text={
+          "\\[ \\boxed{ \\text{CSA2}\n\\text{非重叠序列压缩} + \\text{Top-K 稀疏选择} + \\text{层间 KV / 索引复用} + \\text{Decoder 层级候选池} } \\]"
+        }
+      />,
+    );
+
+    expect(html).toContain("katex-display");
+    expect(html).toContain("menclose");
+    expect(html).not.toContain("\\[ \\boxed");
+  });
+
+  it("keeps indented \\[...\\] math inside list items renderable", () => {
+    const html = renderToStaticMarkup(
+      <Markdown
+        text={[
+          "1. 被选中的 Main KV：",
+          "   \\[",
+          "   \\left\\{c_{s(l),j}:j\\in\\mathcal I_{l,i}\\right\\}",
+          "   \\]",
+          "",
+          "其中 \\(s(l)\\) 是当前层使用的主 KV 来源层。",
+          "",
+          "2. 当前层的 SWA KV：",
+          "   \\[",
+          "   \\left\\{K_{l,t}^{\\mathrm{swa}}\\right\\}",
+          "   \\]",
+        ].join("\n")}
+      />,
+    );
+
+    expect(html).not.toContain("katex-error");
+    expect(html).toContain("katex-display");
+    expect(html.match(/class="katex-display"/g)).toHaveLength(2);
+    expect(html).toContain("其中");
+  });
+
+  it("renders LaTeX \\(...\\) inline math with KaTeX", () => {
+    const html = renderToStaticMarkup(
+      <Markdown text={"Energy: \\(E = mc^2\\)."} />,
+    );
+
+    expect(html).toContain('class="katex"');
+    expect(html).not.toContain("katex-display");
+    expect(html).not.toContain("\\(");
+  });
+
+  it("does not convert LaTeX delimiters inside code spans or fences", () => {
+    const html = renderToStaticMarkup(
+      <Markdown
+        text={"Inline `\\(x\\)` and\n\n```md\n\\[ y \\]\n```"}
+      />,
+    );
+
+    expect(html).not.toContain('class="katex"');
+    expect(html).toContain("\\[ y \\]");
+  });
+
+  it("keeps LaTeX line breaks inside math untouched", () => {
+    const html = renderToStaticMarkup(
+      <Markdown
+        text={"$$\\begin{aligned} a &= 1 \\\\[2pt] b &= 2 \\end{aligned}$$"}
+      />,
+    );
+
+    expect(html).toContain("katex-display");
+    expect(html).toContain("aligned");
+  });
+
   it("routes a mermaid fence to the diagram renderer", () => {
     const html = renderToStaticMarkup(
       <Markdown text={"```mermaid\ngraph TD\n  A[Start] --> B[Done]\n```"} />,
