@@ -1,5 +1,11 @@
 /** How the file pane renders one workspace file. */
-export type FilePreviewKind = "text" | "svg" | "pdf" | "csv" | "markdown";
+export type FilePreviewKind =
+  | "text"
+  | "svg"
+  | "image"
+  | "pdf"
+  | "csv"
+  | "markdown";
 
 /** Hard cap on CSV body rows rendered into the DOM. */
 export const MAX_CSV_ROWS = 1000;
@@ -12,6 +18,16 @@ export function filePreviewKind(path: string): FilePreviewKind {
   switch (name.slice(dot + 1)) {
     case "svg":
       return "svg";
+    case "png":
+    case "jpg":
+    case "jpeg":
+    case "jfif":
+    case "gif":
+    case "webp":
+    case "avif":
+    case "bmp":
+    case "ico":
+      return "image";
     case "pdf":
       return "pdf";
     case "csv":

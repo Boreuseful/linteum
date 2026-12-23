@@ -24,18 +24,20 @@ interface DragState {
 }
 
 /**
- * SVG preview with the same pan/zoom feel as the Mermaid viewer: drag to pan,
- * zoom keys and buttons around the centre, double-click to reset. The image is
- * scaled through its layout width so the browser re-rasterises the vector at
- * the new size instead of stretching a cached bitmap.
+ * Image preview with the same pan/zoom feel as the Mermaid viewer: drag to
+ * pan, zoom keys and buttons around the centre, double-click to reset.
+ * Vectors are scaled through layout width so the browser re-rasterises them
+ * at the new size; raster images fit the stage at 100% and scale via CSS.
  */
-export function SvgPreview({
+export function ImagePreview({
   src,
   name,
+  vector = false,
   onError,
 }: {
   src: string;
   name: string;
+  vector?: boolean;
   onError: () => void;
 }) {
   const strings = useStrings();
@@ -97,7 +99,7 @@ export function SvgPreview({
 
   return (
     <div
-      className={`file-svg-stage${dragging ? " dragging" : ""}`}
+      className={`file-image-stage${dragging ? " dragging" : ""}`}
       tabIndex={0}
       aria-label={name}
       onPointerDown={onPointerDown}
@@ -107,14 +109,19 @@ export function SvgPreview({
       onDoubleClick={reset}
     >
       <div
-        className="file-svg-canvas"
+        className="file-image-canvas"
         style={{ transform: `translate(${view.x}px, ${view.y}px)` }}
       >
         <img
           src={src}
           alt={name}
           draggable={false}
-          style={{ width: `${view.scale * 100}%` }}
+          className={vector ? "file-image-vector" : "file-image-raster"}
+          style={
+            vector
+              ? { width: `${view.scale * 100}%` }
+              : { transform: `scale(${view.scale})` }
+          }
           onError={onError}
         />
       </div>
@@ -124,7 +131,7 @@ export function SvgPreview({
         onZoomOut={zoomOut}
         onReset={reset}
       />
-      <div className="file-zoom-hint">{strings.files.svgHint}</div>
+      <div className="file-zoom-hint">{strings.files.imageHint}</div>
     </div>
   );
 }

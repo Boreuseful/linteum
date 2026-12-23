@@ -511,8 +511,10 @@ export const en = {
     emptyFolder: "This folder is empty.",
     csvTruncated: "Only the first rows are shown.",
     pdfUnavailable: "PDF preview is unavailable.",
+    imageUnavailable: "Image preview is unavailable.",
+    imageFailed: "Couldn't display this image.",
     svgFailed: "Couldn't render this SVG. Showing the source instead.",
-    svgHint: "Drag to pan · + / − to zoom · 0 to reset",
+    imageHint: "Drag to pan · + / − to zoom · 0 to reset",
   },
 
   overlays: {
@@ -1182,8 +1184,10 @@ export const zhCN: Strings = {
     emptyFolder: "此文件夹为空。",
     csvTruncated: "仅显示前面的行。",
     pdfUnavailable: "无法预览 PDF。",
+    imageUnavailable: "无法预览图像。",
+    imageFailed: "无法显示此图像。",
     svgFailed: "无法渲染此 SVG，改为显示源码。",
-    svgHint: "拖动平移 · + / − 缩放 · 0 重置",
+    imageHint: "拖动平移 · + / − 缩放 · 0 重置",
   },
 
   overlays: {

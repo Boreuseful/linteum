@@ -14,6 +14,24 @@ describe("filePreviewKind", () => {
     expect(filePreviewKind("/w/guide.Markdown")).toBe("markdown");
   });
 
+  it("detects raster image formats case-insensitively", () => {
+    for (const ext of [
+      "png",
+      "jpg",
+      "jpeg",
+      "jfif",
+      "gif",
+      "webp",
+      "avif",
+      "bmp",
+      "ico",
+    ]) {
+      expect(filePreviewKind(`/w/picture.${ext}`)).toBe("image");
+      expect(filePreviewKind(`/w/picture.${ext.toUpperCase()}`)).toBe("image");
+    }
+    expect(filePreviewKind("/w/archive.png.bak")).toBe("text");
+  });
+
   it("treats other files and extensionless paths as text", () => {
     expect(filePreviewKind("/w/main.ts")).toBe("text");
     expect(filePreviewKind("/w/Makefile")).toBe("text");
