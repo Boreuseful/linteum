@@ -80,6 +80,12 @@ pub const COMMANDS: &[SlashCommand] = &[
         action: UiAction::SidebarRefresh,
     },
     SlashCommand {
+        id: "image",
+        label: "Upload image",
+        description: "Attach a local image to a message",
+        action: UiAction::AttachImage,
+    },
+    SlashCommand {
         id: "compact",
         label: "Compact context",
         description: "Summarize earlier context",

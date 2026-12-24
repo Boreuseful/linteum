@@ -120,6 +120,7 @@ pub enum UiAction {
     Quit,
     ExitSession,
     ExecuteSlashCommand,
+    AttachImage,
     CompleteSlashCommand,
     CloseSlashMenu,
     ToggleSidebar,
@@ -294,6 +295,9 @@ pub fn reduce(state: &mut TuiState, input: Input) -> Vec<Effect> {
 fn reduce_action(state: &mut TuiState, action: UiAction) -> Vec<Effect> {
     match action {
         UiAction::Send => send_action(state),
+        UiAction::AttachImage => vec![Effect::ShowToast(Toast {
+            text: "usage: /image <path> [text]".to_owned(),
+        })],
         UiAction::Interrupt => interrupt_action(state),
         UiAction::Newline => {
             state.composer.text.push('\n');
@@ -1121,6 +1125,13 @@ fn exit_session(state: &mut TuiState) -> Vec<Effect> {
 }
 
 fn execute_slash_command(state: &mut TuiState) -> Vec<Effect> {
+    let raw = state.composer.text.clone();
+    if raw == "/image" || raw.starts_with("/image ") {
+        state.composer.text.clear();
+        state.composer.cursor = 0;
+        state.slash = Default::default();
+        return attach_image_effects(state, &raw);
+    }
     if let Some(effects) = plugins::execute_slash(state) {
         return effects;
     }
@@ -1144,6 +1155,71 @@ fn execute_slash_command(state: &mut TuiState) -> Vec<Effect> {
     state.composer.cursor = 0;
     state.slash = Default::default();
     reduce_action(state, command.action)
+}
+
+fn attach_image_effects(state: &mut TuiState, raw: &str) -> Vec<Effect> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 2 {
+        return vec![Effect::ShowToast(Toast {
+            text: "usage: /image <path> [text]".to_owned(),
+        })];
+    }
+    if !state
+        .features
+        .iter()
+        .any(|feature| feature == "attachments.user")
+    {
+        return vec![Effect::ShowToast(Toast {
+            text: "gateway does not support user image uploads".to_owned(),
+        })];
+    }
+    if !matches!(state.connection, ConnectionState::Live) {
+        return vec![Effect::ShowToast(Toast {
+            text: "not connected — not sent".to_owned(),
+        })];
+    }
+    let Some(session) = state.session.as_ref() else {
+        return vec![Effect::ShowToast(Toast {
+            text: "no active session".to_owned(),
+        })];
+    };
+    let raw_path = parts[1];
+    let path = if std::path::Path::new(raw_path).is_absolute() {
+        raw_path.to_owned()
+    } else {
+        let root = session
+            .workspace
+            .as_deref()
+            .or(state.workspace_root.as_deref())
+            .unwrap_or(".");
+        std::path::Path::new(root)
+            .join(raw_path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let text = if parts.len() > 2 {
+        parts[2..].join(" ")
+    } else {
+        String::new()
+    };
+    let client_message_id = queue::new_client_message_id();
+    state
+        .queue
+        .enqueue(raw.to_owned(), client_message_id.clone());
+    if state.compaction.active() {
+        state
+            .activity
+            .push("context", "message queued until compaction completes");
+    }
+    let mut args = Map::new();
+    args.insert("path".into(), Value::String(path));
+    args.insert("text".into(), Value::String(text));
+    args.insert("client_message_id".into(), Value::String(client_message_id));
+    vec![Effect::SendCommand(CommandSpec {
+        name: "__attachment_local".to_owned(),
+        args,
+        session_id: Some(session.id.clone()),
+    })]
 }
 
 /// Tab autocomplete: replace the typed query with the highlighted command so

@@ -21,7 +21,15 @@ pub fn transcript_lines(state: &TuiState, width: u16, theme: &Theme) -> Vec<Line
         match item {
             Item::User(user) => {
                 lines.push(Line::from(Span::styled("You", theme.accent)));
-                lines.extend(plain_lines(&user.text, theme.text));
+                if !user.text.is_empty() {
+                    lines.extend(plain_lines(&user.text, theme.text));
+                }
+                for image in &user.images {
+                    lines.push(Line::from(Span::styled(
+                        format!("[image: {image}]"),
+                        theme.muted,
+                    )));
+                }
                 lines.push(Line::from(""));
             }
             Item::Assistant(assistant) => {

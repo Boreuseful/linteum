@@ -256,6 +256,7 @@ pub async fn run_supervisor(
         }
         tracing::info!(?features, "gateway connected");
         let limits = parse_limits(result.result.get("limits"));
+        let max_command_bytes = limits.max_command_bytes;
         let instance_id = parse_instance_id(result.result.get("instance_id"));
         let connected = if first_connection {
             ConnectionEvent::Connected {
@@ -286,6 +287,16 @@ pub async fn run_supervisor(
                         shutdown = true;
                         break;
                     };
+                    if spec.name == "__attachment_local" {
+                        let result = perform_local_image(
+                            &handle, &spec, max_command_bytes,
+                        ).await;
+                        if input_tx.send(Input::CommandResult(result)).await.is_err() {
+                            shutdown = true;
+                            break;
+                        }
+                        continue;
+                    }
                     let send = handle.send(spec);
                     tokio::pin!(send);
                     let result = tokio::select! {
@@ -461,6 +472,225 @@ fn parse_limits(value: Option<&Value>) -> Limits {
         client_queue_frames: field("client_queue_frames"),
         history_page_size: field("history_page_size"),
     }
+}
+
+fn image_error_info(code: &str, message: impl Into<String>) -> ErrorInfo {
+    ErrorInfo {
+        code: code.to_owned(),
+        source: "gateway".to_owned(),
+        location: "connection::supervisor".to_owned(),
+        message: message.into(),
+        exc_type: None,
+        detail: String::new(),
+        retryable: false,
+        enters_history: false,
+        context: Value::Null,
+    }
+}
+
+fn local_failure_result(client_message_id: &str, error: ErrorInfo) -> CommandResult {
+    CommandResult {
+        v: 1,
+        id: String::new(),
+        reply_to: String::new(),
+        ok: false,
+        result: serde_json::json!({"client_message_id": client_message_id}),
+        error: Some(error),
+        name: Some("user.message".to_owned()),
+    }
+}
+
+fn error_from_result(result: &CommandResult) -> ErrorInfo {
+    result
+        .error
+        .clone()
+        .unwrap_or_else(|| image_error_info("E_INTERNAL", "gateway command failed"))
+}
+
+async fn perform_local_image(
+    handle: &BrokerHandle,
+    spec: &CommandSpec,
+    max_command_bytes: u64,
+) -> CommandResult {
+    use base64::Engine as _;
+
+    let client_message_id = spec
+        .args
+        .get("client_message_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let path = spec
+        .args
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let text = spec
+        .args
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let session_id = spec.session_id.clone();
+    if path.is_empty() {
+        return local_failure_result(
+            &client_message_id,
+            image_error_info("E_IMAGE_INVALID", "image path is empty"),
+        );
+    }
+    let metadata = match tokio::fs::metadata(&path).await {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            return local_failure_result(
+                &client_message_id,
+                image_error_info(
+                    "E_IMAGE_UNAVAILABLE",
+                    format!("image file unavailable: {error}"),
+                ),
+            );
+        }
+    };
+    if !metadata.is_file() {
+        return local_failure_result(
+            &client_message_id,
+            image_error_info("E_IMAGE_INVALID", "target is not a regular file"),
+        );
+    }
+    if metadata.len() > 64 * 1024 * 1024 {
+        return local_failure_result(
+            &client_message_id,
+            image_error_info("E_IMAGE_TOO_LARGE", "image file is too large"),
+        );
+    }
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return local_failure_result(
+                &client_message_id,
+                image_error_info(
+                    "E_IMAGE_UNAVAILABLE",
+                    format!("failed to read image: {error}"),
+                ),
+            );
+        }
+    };
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("image");
+    let max_command = if max_command_bytes > 0 {
+        max_command_bytes as usize
+    } else {
+        262_144usize
+    };
+    let base64_full = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let attachment: Option<Value>;
+    if base64_full.len() + 1024 <= max_command {
+        let mut args = Map::new();
+        args.insert("data".into(), Value::String(base64_full));
+        args.insert("name".into(), Value::String(name.to_owned()));
+        let result = match handle
+            .send(CommandSpec {
+                name: "attachment.admit".to_owned(),
+                args,
+                session_id: session_id.clone(),
+            })
+            .await
+        {
+            Ok(result) if result.ok => result,
+            Ok(result) => {
+                return local_failure_result(&client_message_id, error_from_result(&result));
+            }
+            Err(error) => {
+                return local_failure_result(
+                    &client_message_id,
+                    synthetic_error(error).error.unwrap(),
+                );
+            }
+        };
+        attachment = result.result.get("attachment").cloned();
+    } else {
+        let chunk_size = ((max_command.saturating_sub(4096)) * 3 / 4).max(1024);
+        let upload_id = uuid::Uuid::new_v4().simple().to_string();
+        let mut final_attachment = None;
+        for (index, chunk) in bytes.chunks(chunk_size).enumerate() {
+            let eof = (index + 1) * chunk_size >= bytes.len();
+            let mut args = Map::new();
+            args.insert("upload_id".into(), Value::String(upload_id.clone()));
+            args.insert(
+                "data".into(),
+                Value::String(base64::engine::general_purpose::STANDARD.encode(chunk)),
+            );
+            args.insert("eof".into(), Value::Bool(eof));
+            if index == 0 {
+                args.insert("name".into(), Value::String(name.to_owned()));
+            }
+            let result = match handle
+                .send(CommandSpec {
+                    name: "attachment.upload".to_owned(),
+                    args,
+                    session_id: session_id.clone(),
+                })
+                .await
+            {
+                Ok(result) if result.ok => result,
+                Ok(result) => {
+                    return local_failure_result(&client_message_id, error_from_result(&result));
+                }
+                Err(error) => {
+                    return local_failure_result(
+                        &client_message_id,
+                        synthetic_error(error).error.unwrap(),
+                    );
+                }
+            };
+            if eof {
+                final_attachment = result.result.get("attachment").cloned();
+            }
+        }
+        attachment = final_attachment;
+    }
+    let Some(attachment) = attachment else {
+        return local_failure_result(
+            &client_message_id,
+            image_error_info("E_IMAGE_UNAVAILABLE", "gateway returned no attachment"),
+        );
+    };
+    let mut content: Vec<Value> = Vec::new();
+    if !text.is_empty() {
+        content.push(serde_json::json!({"type": "text", "text": text}));
+    }
+    content.push(attachment);
+    let mut args = Map::new();
+    args.insert("content".into(), Value::Array(content));
+    args.insert(
+        "client_message_id".into(),
+        Value::String(client_message_id.clone()),
+    );
+    let mut result = match handle
+        .send(CommandSpec {
+            name: "user.message".to_owned(),
+            args,
+            session_id,
+        })
+        .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let mut failed = synthetic_error(error);
+            failed.name = Some("user.message".to_owned());
+            failed.result = serde_json::json!({"client_message_id": client_message_id});
+            return failed;
+        }
+    };
+    if result.name.is_none() {
+        result.name = Some("user.message".to_owned());
+    }
+    if result.result.get("client_message_id").is_none() {
+        result.result = serde_json::json!({"client_message_id": client_message_id});
+    }
+    result
 }
 
 fn synthetic_error(error: CommandError) -> CommandResult {

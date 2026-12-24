@@ -16,6 +16,7 @@ pub fn help_lines(theme: &Theme) -> Vec<Line<'static>> {
         Line::from("Ctrl+N new session · Ctrl+P palette · Ctrl+R reasoning · Ctrl+G resume"),
         Line::from("Ctrl+Q quit · Esc close overlay"),
         Line::from("/mode · /mode status · /mode <name-or-id> · /plugins"),
+        Line::from("/image <path> [text] · attach a local image"),
         Line::from(""),
         Line::from(ratatui::text::Span::styled(
             "All actions are available in the command palette.",
