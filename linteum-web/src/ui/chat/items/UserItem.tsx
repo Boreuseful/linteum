@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { useObjectUrl } from "../../../hooks/useObjectUrl";
 import { useStrings } from "../../../hooks/useStrings";
 import { useAppState } from "../../../hooks/useStore";
 import type { UserImageBlock } from "../../../protocol/frames";
@@ -19,23 +20,15 @@ function UserImageThumb({ image }: { image: UserImageBlock }) {
     if (!artifact) controller.readArtifact(image.ref);
   }, [artifact, image.ref]);
 
-  const blobUrl = useMemo(() => {
+  const blob = useMemo(() => {
     if (!artifact || artifact.chunks.length === 0) return null;
     const bytes = decodeArtifactChunks(artifact.chunks);
     if (bytes.length === 0) return null;
     const copy = new Uint8Array(bytes.length);
     copy.set(bytes);
-    return URL.createObjectURL(
-      new Blob([copy.buffer as ArrayBuffer], { type: image.mime }),
-    );
+    return new Blob([copy.buffer as ArrayBuffer], { type: image.mime });
   }, [artifact, artifact?.chunks, image.mime]);
-
-  useEffect(
-    () => () => {
-      if (blobUrl) URL.revokeObjectURL(blobUrl);
-    },
-    [blobUrl],
-  );
+  const blobUrl = useObjectUrl(blob);
 
   if (blobUrl) {
     return (
