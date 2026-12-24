@@ -281,13 +281,17 @@ def project(event, state: ProjectorState) -> tuple[list[ProjectedFrame], Project
 
     # -- user domain ------------------------------------------------------
     if etype == "user.message":
-        frames.append(ProjectedFrame("user.message", {
+        frame_payload = {
             "text": payload.get("text", ""),
             "client_message_id": payload.get("client_message_id"),
             "client_id": payload.get("client_id"),
             "event_id": event.id,
             "trace_id": event.trace_id,
-        }))
+        }
+        content = payload.get("content")
+        if isinstance(content, list) and content:
+            frame_payload["content"] = content
+        frames.append(ProjectedFrame("user.message", frame_payload))
         phase = phases.THINKING
         streaming = None
         last_error = None

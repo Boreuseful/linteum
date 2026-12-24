@@ -74,7 +74,13 @@ from .context import (
 from .interrupt import InterruptController
 from .instructions import has_baseline_instructions, load_baseline_message
 from .instructions.service import InstructionService
-from .images import ImageAttachmentService
+from .images import (
+    ImageAttachmentService,
+    ImageInvalidError,
+    ImageTooLargeError,
+    ImageUnsupportedError,
+    validate_image_block,
+)
 from .llm.adapters import create_adapter
 from .llm.executor import LLMExecutor
 from .llm.registry import (
@@ -474,6 +480,12 @@ class AgentHost:
             service.max_side = int(settings.max_side)
             service.max_images_per_tool_result = int(
                 settings.max_images_per_tool_result
+            )
+            service.max_images_per_user_message = int(
+                getattr(settings, "max_images_per_user_message", 8)
+            )
+            service.max_user_message_image_bytes = int(
+                getattr(settings, "max_user_message_image_bytes", 16 * 1024 * 1024)
             )
         executor = getattr(self, "executor", None)
         if executor is not None:
@@ -894,8 +906,8 @@ class AgentHost:
         specs.extend(self.plugins.tool_specs())
         return specs
 
-    def _image_route_gate(self, session_id: str) -> bool:
-        """True only when the session's effective exact route declares image input."""
+    def _effective_route_modalities(self, session_id: str):
+        """Return the effective route's declared modalities, or ``None``."""
         try:
             pinned = self.router.pinned(session_id)
             if pinned is not None:
@@ -911,17 +923,89 @@ class AgentHost:
                 try:
                     llm = cfg.agent.profile(profile)
                 except ConfigError:
-                    return False
+                    return None
                 adapter_key = profile_adapter_key(profile)
                 model = llm.model
             if not self.llm_registry.has(adapter_key):
-                return False
+                return None
             adapter = self.llm_registry.get(adapter_key)
             capabilities = adapter.capabilities(model)
-            modalities = getattr(capabilities, "input_modalities", None)
-            return modalities is not None and "image" in modalities
+            return getattr(capabilities, "input_modalities", None)
         except Exception:  # noqa: BLE001 - a broken route is simply unsupported
-            return False
+            return None
+
+    def _image_route_gate(self, session_id: str) -> bool:
+        """True only when the session's effective exact route declares image input."""
+        modalities = self._effective_route_modalities(session_id)
+        return modalities is not None and "image" in modalities
+
+    def _require_user_image_route(self, session_id: str) -> None:
+        """Reject user image images only on explicitly text-only routes."""
+        modalities = self._effective_route_modalities(session_id)
+        if modalities is not None and "image" not in modalities:
+            raise ImageUnsupportedError(
+                "current model route does not accept image input; "
+                "set input_modalities: [text, image] on the selected profile"
+            )
+
+    def user_images_enabled(self) -> bool:
+        cfg = self._current_config()
+        return bool(
+            cfg.agent.images.enabled
+            and self.image_service is not None
+            and self.image_service.available
+        )
+
+    async def admit_user_image(
+        self, session_id: str, data: bytes, *, name: Optional[str] = None,
+    ) -> dict:
+        """Validate, persist and return one user-uploaded image block."""
+        if not self.user_images_enabled():
+            raise ImageUnsupportedError(
+                "image input is disabled or the attachment store is unavailable"
+            )
+        self._require_user_image_route(session_id)
+        return await self.image_service.admit_bytes(
+            data, filename_hint=name, session_id=session_id,
+        )
+
+    async def validate_user_image_blocks(
+        self, session_id: str, blocks: Sequence[dict],
+    ) -> list[dict]:
+        """Validate user message image blocks against store limits and bytes."""
+        if not self.user_images_enabled():
+            raise ImageUnsupportedError(
+                "image input is disabled or the attachment store is unavailable"
+            )
+        self._require_user_image_route(session_id)
+        settings = self._current_config().agent.images
+        if not isinstance(blocks, (list, tuple)) or not blocks:
+            raise ImageInvalidError("at least one image block is required")
+        if len(blocks) > int(settings.max_images_per_user_message):
+            raise ImageTooLargeError(
+                "too many images in user message: "
+                f"{len(blocks)} > {settings.max_images_per_user_message}"
+            )
+        total = 0
+        for block in blocks:
+            if not isinstance(block, dict):
+                raise ImageInvalidError("image block must be an object")
+            problem = validate_image_block(
+                block, require_metadata=True, strict_ref=True,
+            )
+            if problem is not None:
+                raise ImageInvalidError(problem)
+            total += int(block.get("bytes", 0))
+        if total > int(settings.max_user_message_image_bytes):
+            raise ImageTooLargeError(
+                f"user message images total {total} bytes; "
+                f"limit is {settings.max_user_message_image_bytes}"
+            )
+        normalised: list[dict] = []
+        for block in blocks:
+            _data, block_out = await self.image_service.resolve(block)
+            normalised.append(block_out)
+        return normalised
 
     # -- async ReAct assembly (§5.5 / §14) ---------------------------------
     def _background_targets(

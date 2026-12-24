@@ -77,6 +77,8 @@ FEATURES: tuple = (
     # Explicit session-level provider/model switching from the chat view
     # (fix_config_llm §3.7).
     "session.profile",
+    # Phase 2: user-uploaded image attachments for prompt messages.
+    "attachments.user",
 )
 
 #: Commands a client may send (§5.2).  Anything else is ``E_UNKNOWN_COMMAND``.
@@ -91,6 +93,8 @@ KNOWN_COMMANDS: frozenset = frozenset(
         "session.subscribe",
         "session.unsubscribe",
         "user.message",
+        "attachment.admit",
+        "attachment.upload",
         "user.interrupt",
         "approval.decide",
         "agent.resume",
@@ -143,6 +147,15 @@ _MODE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 #: runtime-free, so the pattern is duplicated here rather than imported.
 _PLUGIN_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _CONFIG_KEY = re.compile(r"^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$")
+_ART_REF = re.compile(r"^art:[0-9a-f]{64}$")
+_UPLOAD_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_IMAGE_KEYS = frozenset({
+    "type", "ref", "mime", "bytes", "width", "height", "name",
+    "original_dimensions", "offloaded",
+})
+_IMAGE_MIMES = frozenset({
+    "image/png", "image/jpeg", "image/webp", "image/gif",
+})
 
 #: Upper bounds for one config command (web-config §6.6).
 CONFIG_MAX_CHANGES = 128
@@ -282,6 +295,83 @@ def command_session_id(cmd: "Command") -> Optional[str]:
     return validate_session_id(value) if value is not None else None
 
 
+def _validate_user_message_args(args: Mapping) -> None:
+    """Shape-check ``user.message`` text/content blocks (runtime-free)."""
+    if "content" not in args:
+        _string(args, "text", required=True)
+        return
+    content = args.get("content")
+    if not isinstance(content, (list, tuple)) or not content:
+        raise _bad("user.message.content must be a non-empty list")
+    text_parts: list[str] = []
+    for index, part in enumerate(content):
+        if not isinstance(part, Mapping):
+            raise _bad(f"user.message.content[{index}] must be an object")
+        kind = part.get("type")
+        if kind == "text":
+            extra = set(part) - {"type", "text"}
+            if extra:
+                raise _bad(
+                    f"user.message.content[{index}] has unexpected fields",
+                    fields=sorted(extra),
+                )
+            text = part.get("text")
+            if not isinstance(text, str):
+                raise _bad(f"user.message.content[{index}].text must be a string")
+            text_parts.append(text)
+        elif kind == "image":
+            extra = set(part) - _IMAGE_KEYS
+            if extra:
+                raise _bad(
+                    f"user.message.content[{index}] has unexpected fields",
+                    fields=sorted(extra),
+                )
+            ref = part.get("ref")
+            if not isinstance(ref, str) or not _ART_REF.match(ref):
+                raise _bad(f"user.message.content[{index}].ref is invalid")
+            mime = part.get("mime")
+            if not isinstance(mime, str) or mime not in _IMAGE_MIMES:
+                raise _bad(f"user.message.content[{index}].mime is invalid")
+            for key in ("bytes", "width", "height"):
+                value = part.get(key)
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise _bad(
+                        f"user.message.content[{index}].{key} must be a positive integer"
+                    )
+            if "name" in part:
+                name = part["name"]
+                if (
+                    not isinstance(name, str) or not name or len(name) > 255
+                    or "/" in name or "\\" in name
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+                ):
+                    raise _bad(f"user.message.content[{index}].name is invalid")
+            if "original_dimensions" in part:
+                original = part["original_dimensions"]
+                if (
+                    not isinstance(original, (list, tuple)) or len(original) != 2
+                    or any(
+                        isinstance(v, bool) or not isinstance(v, int) or v <= 0
+                        for v in original
+                    )
+                ):
+                    raise _bad(
+                        f"user.message.content[{index}].original_dimensions is invalid"
+                    )
+            if "offloaded" in part and not isinstance(part["offloaded"], bool):
+                raise _bad(f"user.message.content[{index}].offloaded must be boolean")
+        else:
+            raise _bad(
+                f"user.message.content[{index}].type must be text or image"
+            )
+    if "text" in args:
+        text = args.get("text")
+        if not isinstance(text, str):
+            raise _bad("user.message.text must be a string")
+        if text != "".join(text_parts):
+            raise _bad("user.message.text does not match content text blocks")
+
+
 def validate_command(cmd: "Command") -> None:
     """Whitelist + per-command structural validation (§5.2 / §6.8)."""
     if cmd.name not in KNOWN_COMMANDS:
@@ -356,9 +446,29 @@ def validate_command(cmd: "Command") -> None:
     if cmd.name == "user.message":
         if command_session_id(cmd) is None:
             raise _bad("user.message requires session_id")
-        _string(args, "text", required=True)
+        _validate_user_message_args(args)
         _string(args, "client_message_id", required=True)
         _json_mapping(args, "metadata")
+        return
+
+    if cmd.name == "attachment.admit":
+        if command_session_id(cmd) is None:
+            raise _bad("attachment.admit requires session_id")
+        _string(args, "data", required=True)
+        _string(args, "name")
+        return
+
+    if cmd.name == "attachment.upload":
+        if command_session_id(cmd) is None:
+            raise _bad("attachment.upload requires session_id")
+        upload_id = args.get("upload_id")
+        if not isinstance(upload_id, str) or not _UPLOAD_ID.match(upload_id):
+            raise _bad("attachment.upload.upload_id is invalid")
+        _string(args, "data", required=True)
+        eof = args.get("eof")
+        if not isinstance(eof, bool):
+            raise _bad("attachment.upload.eof must be a boolean")
+        _string(args, "name")
         return
 
     if cmd.name == "user.interrupt":

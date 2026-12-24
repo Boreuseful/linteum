@@ -21,8 +21,10 @@ from .format import (
 from .model import (
     DEFAULT_MAX_BYTES,
     DEFAULT_MAX_IMAGES_PER_TOOL_RESULT,
+    DEFAULT_MAX_IMAGES_PER_USER_MESSAGE,
     DEFAULT_MAX_PIXELS,
     DEFAULT_MAX_SIDE,
+    DEFAULT_MAX_USER_MESSAGE_IMAGE_BYTES,
     ImageAttachmentRef,
     image_part_to_dict,
     make_image_block,
@@ -47,6 +49,8 @@ class ImageAttachmentService:
         max_pixels: Optional[int] = None,
         max_side: Optional[int] = None,
         max_images_per_tool_result: Optional[int] = None,
+        max_images_per_user_message: Optional[int] = None,
+        max_user_message_image_bytes: Optional[int] = None,
     ) -> None:
         self.artifacts = artifacts
         if settings is not None:
@@ -57,6 +61,14 @@ class ImageAttachmentService:
                 settings, "max_images_per_tool_result",
                 max_images_per_tool_result,
             )
+            max_images_per_user_message = getattr(
+                settings, "max_images_per_user_message",
+                max_images_per_user_message,
+            )
+            max_user_message_image_bytes = getattr(
+                settings, "max_user_message_image_bytes",
+                max_user_message_image_bytes,
+            )
         self.max_bytes = int(max_bytes if max_bytes is not None else DEFAULT_MAX_BYTES)
         self.max_pixels = int(
             max_pixels if max_pixels is not None else DEFAULT_MAX_PIXELS
@@ -66,6 +78,16 @@ class ImageAttachmentService:
             max_images_per_tool_result
             if max_images_per_tool_result is not None
             else DEFAULT_MAX_IMAGES_PER_TOOL_RESULT
+        )
+        self.max_images_per_user_message = int(
+            max_images_per_user_message
+            if max_images_per_user_message is not None
+            else DEFAULT_MAX_IMAGES_PER_USER_MESSAGE
+        )
+        self.max_user_message_image_bytes = int(
+            max_user_message_image_bytes
+            if max_user_message_image_bytes is not None
+            else DEFAULT_MAX_USER_MESSAGE_IMAGE_BYTES
         )
 
     @property
@@ -144,6 +166,59 @@ class ImageAttachmentService:
             height=info.height,
             name=sanitize_image_name(filename_hint),
         )
+
+    async def admit_prompt_images(
+        self,
+        images,
+        *,
+        session_id: Optional[str] = None,
+        max_images: Optional[int] = None,
+        max_total_bytes: Optional[int] = None,
+    ) -> tuple[dict, ...]:
+        """Validate and persist user-supplied images in order.
+
+        ``images`` is a sequence of ``(bytes, filename_hint)`` pairs (or bare
+        bytes).  Count and total-byte limits are checked before any write; each
+        image still goes through :meth:`admit_bytes`.
+        """
+        limit_count = (
+            self.max_images_per_user_message if max_images is None else max_images
+        )
+        limit_total = (
+            self.max_user_message_image_bytes
+            if max_total_bytes is None else max_total_bytes
+        )
+        items = list(images)
+        if not items:
+            raise ImageInvalidError("at least one image is required")
+        if limit_count is not None and len(items) > int(limit_count):
+            raise ImageTooLargeError(
+                f"too many images: {len(items)} > {int(limit_count)}"
+            )
+        prepared: list[tuple[bytes, Optional[str]]] = []
+        total = 0
+        for item in items:
+            if isinstance(item, tuple):
+                if len(item) != 2:
+                    raise ImageInvalidError("image entry must be (bytes, name)")
+                data, name = item
+            else:
+                data, name = item, None
+            if not isinstance(data, (bytes, bytearray)):
+                raise ImageInvalidError("image data must be bytes")
+            raw = bytes(data)
+            total += len(raw)
+            if limit_total is not None and total > int(limit_total):
+                raise ImageTooLargeError(
+                    f"images total {total} bytes; limit is {int(limit_total)}"
+                )
+            prepared.append((raw, name))
+        blocks: list[dict] = []
+        for raw, name in prepared:
+            blocks.append(await self.admit_bytes(
+                raw, filename_hint=name, session_id=session_id,
+            ))
+        return tuple(blocks)
 
     async def resolve(self, image_part: dict) -> tuple[bytes, dict]:
         """Read an attachment and verify hash, format, size and dimensions."""

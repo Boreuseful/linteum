@@ -110,9 +110,9 @@ def _data_uri(part: ImagePart, data: bytes) -> str:
 
 
 def _ensure_message_role(message: LlmMessage) -> None:
-    if message.role != "tool" and _has_image(message.parts):
+    if message.role not in ("user", "tool") and _has_image(message.parts):
         raise UnsupportedCapability(
-            "image content is only supported in tool messages in phase 1"
+            "image content is only supported in user or tool messages"
         )
     if any(isinstance(part, DocPart) for part in message.parts):
         raise UnsupportedCapability("document content blocks are not supported")
@@ -260,6 +260,11 @@ def to_responses_input(
             for call in message.tool_calls
         )
         return items or [{"role": "assistant", "content": ""}]
+    if message.role == "user" and _has_image(message.parts):
+        return [{
+            "role": "user",
+            "content": _responses_content_blocks(message, image_data),
+        }]
     return [{"role": message.role, "content": message.text}]
 
 
@@ -297,7 +302,7 @@ def to_anthropic_message(
     if message.role == "system":
         if any(not isinstance(part, TextPart) for part in message.parts):
             raise UnsupportedCapability(
-                "image content is only supported in tool messages in phase 1"
+                "image content is only supported in user or tool messages"
             )
         return None
     _ensure_message_role(message)
@@ -321,13 +326,16 @@ def to_anthropic_message(
         if message.reasoning_sig:
             block["signature"] = message.reasoning_sig
         blocks.append(block)
-    for part in message.parts:
-        if isinstance(part, TextPart):
-            blocks.append({"type": "text", "text": part.text})
-        else:
-            raise UnsupportedCapability(
-                "image content is only supported in tool messages in phase 1"
-            )
+    if message.role == "user" and _has_image(message.parts):
+        blocks.extend(_anthropic_content_blocks(message, image_data))
+    else:
+        for part in message.parts:
+            if isinstance(part, TextPart):
+                blocks.append({"type": "text", "text": part.text})
+            else:
+                raise UnsupportedCapability(
+                    "image content is only supported in user or tool messages"
+                )
     for call in message.tool_calls:
         blocks.append({"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments})
     return {"role": "assistant" if message.role == "assistant" else "user", "content": blocks}

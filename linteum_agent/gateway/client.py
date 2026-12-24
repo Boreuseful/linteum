@@ -16,10 +16,11 @@ The client keeps two pieces of local state:
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import itertools
 import uuid
-from typing import AsyncIterator, Iterable, Mapping, Optional
+from typing import AsyncIterator, Iterable, Mapping, Optional, Sequence
 
 from .log import get_logger
 from .protocol import (
@@ -386,17 +387,85 @@ class AgentClient:
             "session.delete", {"session_id": session_id}, session_id=session_id
         )
 
+    async def admit_image(
+        self,
+        session_id: str,
+        data: bytes,
+        *,
+        name: Optional[str] = None,
+    ) -> dict:
+        """Admit one local image through the gateway and return its block.
+
+        Small images use ``attachment.admit``; larger ones are split into
+        base64 chunks under the negotiated ``max_command_bytes`` limit.
+        """
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("image data must be bytes")
+        raw = bytes(data)
+        if not raw:
+            raise ClientError({
+                "code": "E_IMAGE_INVALID",
+                "source": "client",
+                "message": "image data is empty",
+                "retryable": False,
+                "enters_history": False,
+            })
+        limits = (self.hello_info or {}).get("limits") or {}
+        max_command = int(limits.get("max_command_bytes") or 262_144)
+        args: dict = {"data": base64.b64encode(raw).decode("ascii")}
+        if name:
+            args["name"] = name
+        if len(args["data"]) + 1024 <= max_command:
+            result = await self.command(
+                "attachment.admit", args, session_id=session_id,
+            )
+            return result["attachment"]
+        chunk_size = max(1024, ((max_command - 4096) * 3) // 4)
+        upload_id = f"up-{uuid.uuid4().hex}"
+        attachment = None
+        for offset in range(0, len(raw), chunk_size):
+            chunk = raw[offset:offset + chunk_size]
+            eof = offset + len(chunk) >= len(raw)
+            chunk_args: dict = {
+                "upload_id": upload_id,
+                "data": base64.b64encode(chunk).decode("ascii"),
+                "eof": eof,
+            }
+            if name and offset == 0:
+                chunk_args["name"] = name
+            result = await self.command(
+                "attachment.upload", chunk_args, session_id=session_id,
+            )
+            if eof:
+                attachment = result.get("attachment")
+        if attachment is None:
+            raise ClientError({
+                "code": "E_IMAGE_UNAVAILABLE",
+                "source": "client",
+                "message": "gateway did not return an admitted attachment",
+                "retryable": False,
+                "enters_history": False,
+            })
+        return attachment
+
     async def send_message(
         self,
         session_id: str,
         text: str,
         *,
+        content: Optional[Sequence[Mapping]] = None,
         client_message_id: Optional[str] = None,
         metadata: Optional[Mapping] = None,
         trace_id: Optional[str] = None,
     ) -> dict:
         client_message_id = client_message_id or f"m-{uuid.uuid4().hex[:16]}"
-        args = {"text": text, "client_message_id": client_message_id}
+        if content is not None:
+            args = {
+                "content": [dict(part) for part in content],
+                "client_message_id": client_message_id,
+            }
+        else:
+            args = {"text": text, "client_message_id": client_message_id}
         if metadata is not None:
             args["metadata"] = dict(metadata)
         return await self.command(

@@ -417,6 +417,16 @@ FIELD_META: dict[str, dict[str, Any]] = {
         "type": "int",
         "minimum": 1,
     },
+    "agent.images.max_images_per_user_message": {
+        "title": "单条用户消息图片数上限",
+        "type": "int",
+        "minimum": 1,
+    },
+    "agent.images.max_user_message_image_bytes": {
+        "title": "单条用户消息图片总字节上限",
+        "type": "int",
+        "minimum": 1,
+    },
     # -- agent.background (async ReAct) ---------------------------------
     "agent.background.enabled": {
         "title": "启用后台任务",

@@ -81,9 +81,9 @@ def project_images(req: LlmRequest, capability: Capabilities) -> LlmRequest:
         return req
     for message in req.messages:
         if any(isinstance(part, ImagePart) for part in message.parts) \
-                and message.role != "tool":
+                and message.role not in ("user", "tool"):
             raise ImageProjectionError(
-                "image content is only supported in tool messages in phase 1"
+                "image content is only supported in user or tool messages"
             )
     modalities: Optional[frozenset] = capability.input_modalities
     if modalities is None:

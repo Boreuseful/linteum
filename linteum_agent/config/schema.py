@@ -169,6 +169,8 @@ class ImageSettings:
     max_pixels: int = 16_777_216
     max_side: int = 8192
     max_images_per_tool_result: int = 8
+    max_images_per_user_message: int = 8
+    max_user_message_image_bytes: int = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -1052,7 +1054,10 @@ def validate_config(
 
     # -- agent.images ---------------------------------------------------
     images = config.agent.images
-    for name in ("max_bytes", "max_pixels", "max_side", "max_images_per_tool_result"):
+    for name in (
+        "max_bytes", "max_pixels", "max_side", "max_images_per_tool_result",
+        "max_images_per_user_message", "max_user_message_image_bytes",
+    ):
         value = getattr(images, name)
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             _issue(issues, f"agent.images.{name}", "E_CONFIG_RANGE", "must be > 0")

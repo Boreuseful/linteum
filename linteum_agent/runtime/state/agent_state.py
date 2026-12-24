@@ -433,13 +433,20 @@ class AgentState:
         from ..images.model import validate_image_block
 
         problems: list = []
+        role = message.get("role")
         for index, part in enumerate(content):
             if not isinstance(part, dict) or part.get("type") != "image":
                 continue
-            if message.get("role") != "tool":
+            if role not in ("user", "tool"):
                 problems.append(
                     f"IMAGE: {prefix} content[{index}] image is only allowed "
-                    "in tool messages"
+                    "in user or tool messages"
+                )
+                continue
+            if role == "user" and is_instruction_message(message):
+                problems.append(
+                    f"IMAGE: {prefix} content[{index}] instruction message "
+                    "may not carry images"
                 )
                 continue
             problem = validate_image_block(

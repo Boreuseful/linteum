@@ -578,7 +578,12 @@ class Agent:
         if not self._mine(ev):
             return
         self.state.observe(ev)
-        message = {"role": "user", "content": ev.payload.get("text", "")}
+        raw_content = ev.payload.get("content")
+        if isinstance(raw_content, list) and raw_content:
+            content = copy.deepcopy(raw_content)
+        else:
+            content = ev.payload.get("text", "")
+        message = {"role": "user", "content": content}
         if self.state.phase == phases.IDLE:
             self._reset_turn_marks()
             # A new turn supersedes an unfinished context-prepare transaction

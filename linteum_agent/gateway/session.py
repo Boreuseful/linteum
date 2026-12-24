@@ -89,6 +89,7 @@ class QueuedInput:
     client_id: Optional[str]
     trace_id: Optional[str]
     metadata: dict = field(default_factory=dict)
+    content: Optional[list] = None
 
 
 @dataclass
@@ -196,6 +197,9 @@ class SessionGateway:
         self._idempotency: OrderedDict[str, dict] = OrderedDict()
         self._decided: OrderedDict[str, str] = OrderedDict()
         self._artifact_refs: set[str] = set()
+        #: In-memory chunked image uploads keyed by (connection id, upload id).
+        self._uploads: dict[tuple[int, str], dict] = {}
+        self._finished_uploads: OrderedDict[tuple[int, str], float] = OrderedDict()
         self._dropped_frames = 0
 
     # ------------------------------------------------------------------
@@ -348,6 +352,8 @@ class SessionGateway:
                 await task
         self._subscribers.clear()
         self._input_queue.clear()
+        self._uploads.clear()
+        self._finished_uploads.clear()
 
     @property
     def state(self) -> ProjectorState:
@@ -359,6 +365,10 @@ class SessionGateway:
     def drop_subscriber(self, connection_id: int) -> None:
         """Forget a disconnected client (called by the server on EOF)."""
         self._subscribers.pop(connection_id, None)
+        for key in [key for key in self._uploads if key[0] == connection_id]:
+            self._uploads.pop(key, None)
+        for key in [key for key in self._finished_uploads if key[0] == connection_id]:
+            self._finished_uploads.pop(key, None)
 
     def broadcast(self, frame: str, payload: Optional[dict] = None, *,
                   ephemeral: bool = False, seq: Optional[int] = None) -> None:
@@ -557,7 +567,8 @@ class SessionGateway:
     async def dispatch(self, cmd: Command, connection: "ClientConnection") -> dict:
         """Route one validated command; returns the ``result`` payload."""
         if self.read_only and cmd.name in (
-            "user.message", "user.interrupt", "agent.resume",
+            "user.message", "attachment.admit", "attachment.upload",
+            "user.interrupt", "agent.resume",
             "session.mode.set", "session.profile.set", "session.compact",
             "session.compaction.delete_last", "session.task.stop",
         ):
@@ -584,6 +595,10 @@ class SessionGateway:
         async with self._command_lock:
             if cmd.name == "user.message":
                 return await self._user_message(cmd, connection)
+            if cmd.name == "attachment.admit":
+                return await self._attachment_admit(cmd, connection)
+            if cmd.name == "attachment.upload":
+                return await self._attachment_upload(cmd, connection)
             if cmd.name == "user.interrupt":
                 self._invalidate_approvals()
                 committed = await self._publish(
@@ -642,7 +657,6 @@ class SessionGateway:
     # -- user input ------------------------------------------------------
     async def _user_message(self, cmd: Command, connection: "ClientConnection") -> dict:
         args = cmd.args
-        text = args["text"]
         client_message_id = args["client_message_id"]
 
         async with self._input_lock:
@@ -654,6 +668,8 @@ class SessionGateway:
                     self.session_id, client_message_id, connection.id,
                 )
                 return {**cached, "duplicate": True}
+
+            text, content = await self._prepare_user_content(args)
 
             # ``steer`` deliberately accepts input while a turn is in flight:
             # the Agent buffers it in ``step_inbox`` and adopts foreground calls
@@ -686,6 +702,7 @@ class SessionGateway:
                     client_id=connection.id,
                     trace_id=cmd.trace_id,
                     metadata=dict(args.get("metadata") or {}),
+                    content=content,
                 ))
                 logger.debug(
                     "session %s queued user.message %s from client=%d "
@@ -710,6 +727,7 @@ class SessionGateway:
                     client_id=connection.id,
                     trace_id=cmd.trace_id,
                     metadata=dict(args.get("metadata") or {}),
+                    content=content,
                 )
             except BaseException:
                 self._published_input_pending = False
@@ -726,6 +744,55 @@ class SessionGateway:
             self._remember(client_message_id, record)
             return dict(record)
 
+    async def _prepare_user_content(self, args: dict) -> tuple[str, Optional[list]]:
+        """Validate/normalise user content blocks and derive legacy ``text``."""
+        raw = args.get("content")
+        if not isinstance(raw, list) or not raw:
+            return args.get("text", ""), None
+        has_image = any(
+            isinstance(part, dict) and part.get("type") == "image"
+            for part in raw
+        )
+        if not has_image:
+            text = "".join(
+                part.get("text", "")
+                for part in raw
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+            return text, None
+        image_blocks = [
+            part for part in raw
+            if isinstance(part, dict) and part.get("type") == "image"
+        ]
+        from ..runtime.images.errors import ImageError
+
+        try:
+            normalised_images = await self.host.validate_user_image_blocks(
+                self.session_id, image_blocks,
+            )
+        except asyncio.CancelledError:
+            raise
+        except ImageError as exc:
+            raise GatewayError(
+                exc.code, str(exc), location=LOCATION_SESSION, exc=exc,
+            ) from exc
+        iterator = iter(normalised_images)
+        content: list = []
+        for part in raw:
+            if not isinstance(part, dict):
+                raise GatewayError(
+                    E_BAD_FRAME, "user content part must be an object",
+                    location=LOCATION_SESSION,
+                )
+            if part.get("type") == "image":
+                content.append(next(iterator))
+            elif part.get("type") == "text":
+                content.append({"type": "text", "text": str(part.get("text", ""))})
+        text = "".join(
+            part["text"] for part in content if part.get("type") == "text"
+        )
+        return text, content
+
     async def _publish_user_message(
         self,
         *,
@@ -734,12 +801,15 @@ class SessionGateway:
         client_id: Optional[str],
         trace_id: Optional[str],
         metadata: dict,
+        content: Optional[list] = None,
     ) -> Optional[Event]:
         payload = {
             "text": text,
             "client_message_id": client_message_id,
             "client_id": client_id,
         }
+        if content is not None:
+            payload["content"] = content
         if metadata:
             payload["metadata"] = metadata
         return await self._publish(
@@ -793,6 +863,121 @@ class SessionGateway:
                 **_receipt(committed),
                 "queued": False,
             })
+
+    # -- attachment admission (Phase 2) ---------------------------------
+    def _decode_upload_chunk(self, data) -> bytes:
+        if not isinstance(data, str) or not data:
+            raise GatewayError(
+                E_BAD_FRAME, "attachment data must be non-empty base64",
+                location=LOCATION_SESSION,
+            )
+        try:
+            raw = base64.b64decode(data, validate=True)
+        except Exception as exc:  # noqa: BLE001 - malformed input is data
+            raise GatewayError(
+                E_BAD_FRAME, "attachment data is not valid base64",
+                location=LOCATION_SESSION, exc=exc,
+            ) from exc
+        if not raw:
+            raise GatewayError(
+                E_BAD_FRAME, "attachment data must not decode to empty bytes",
+                location=LOCATION_SESSION,
+            )
+        return raw
+
+    async def _attachment_admit(self, cmd: Command, connection: "ClientConnection") -> dict:
+        raw = self._decode_upload_chunk(cmd.args.get("data"))
+        from ..runtime.images.errors import ImageError
+
+        try:
+            block = await self.host.admit_user_image(
+                self.session_id, raw, name=cmd.args.get("name"),
+            )
+        except asyncio.CancelledError:
+            raise
+        except ImageError as exc:
+            raise GatewayError(
+                exc.code, str(exc), location=LOCATION_SESSION, exc=exc,
+            ) from exc
+        return {"attachment": block}
+
+    def _drop_stale_uploads(self, now: float) -> None:
+        ttl = 300.0
+        stale = [
+            key for key, state in self._uploads.items()
+            if now - float(state.get("ts", now)) > ttl
+        ]
+        for key in stale:
+            self._uploads.pop(key, None)
+
+    async def _attachment_upload(self, cmd: Command, connection: "ClientConnection") -> dict:
+        upload_id = cmd.args["upload_id"]
+        eof = bool(cmd.args.get("eof"))
+        key = (connection.id, upload_id)
+        now = time.monotonic()
+        self._drop_stale_uploads(now)
+        if key in self._finished_uploads:
+            raise GatewayError(
+                E_BAD_FRAME, "upload_id was already committed",
+                location=LOCATION_SESSION,
+            )
+        raw = self._decode_upload_chunk(cmd.args.get("data"))
+        state = self._uploads.get(key)
+        if state is None:
+            active = sum(1 for k in self._uploads if k[0] == connection.id)
+            if active >= 8:
+                raise GatewayError(
+                    E_BAD_FRAME, "too many concurrent uploads on this connection",
+                    location=LOCATION_SESSION,
+                )
+            state = {"parts": [], "size": 0, "name": cmd.args.get("name")}
+            self._uploads[key] = state
+        if cmd.args.get("name"):
+            state["name"] = cmd.args.get("name")
+        try:
+            max_bytes = int(self.host.current_config().agent.images.max_bytes)
+        except Exception:  # noqa: BLE001 - fall back to service default
+            max_bytes = int(getattr(self.host.image_service, "max_bytes", 4 * 1024 * 1024))
+        if state["size"] + len(raw) > max_bytes:
+            self._uploads.pop(key, None)
+            raise GatewayError(
+                "E_IMAGE_TOO_LARGE",
+                f"image exceeds {max_bytes} bytes",
+                location=LOCATION_SESSION,
+            )
+        state["parts"].append(raw)
+        state["size"] += len(raw)
+        state["ts"] = now
+        if not eof:
+            return {
+                "upload_id": upload_id,
+                "received": state["size"],
+                "eof": False,
+            }
+        data = b"".join(state["parts"])
+        name = state.get("name")
+        self._uploads.pop(key, None)
+        from ..runtime.images.errors import ImageError
+
+        try:
+            block = await self.host.admit_user_image(
+                self.session_id, data, name=name,
+            )
+        except asyncio.CancelledError:
+            raise
+        except ImageError as exc:
+            raise GatewayError(
+                exc.code, str(exc), location=LOCATION_SESSION, exc=exc,
+            ) from exc
+        self._finished_uploads[key] = now
+        while len(self._finished_uploads) > 1024:
+            self._finished_uploads.popitem(last=False)
+        return {
+            "upload_id": upload_id,
+            "received": len(data),
+            "eof": True,
+            "attachment": block,
+        }
 
     # -- approval --------------------------------------------------------
     async def _mode_set(self, cmd: Command, connection: "ClientConnection") -> dict:
