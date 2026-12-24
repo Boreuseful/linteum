@@ -288,8 +288,39 @@ export function sessionSubscribeArgs(afterSeq = 0): Record<string, unknown> {
   return { after_seq: afterSeq, mode: "view" };
 }
 
-export function userMessageArgs(text: string, clientMessageId: string): Record<string, unknown> {
+export function userMessageArgs(
+  text: string,
+  clientMessageId: string,
+  content?: readonly unknown[],
+): Record<string, unknown> {
+  if (content && content.length > 0) {
+    return { content: [...content], client_message_id: clientMessageId };
+  }
   return { text, client_message_id: clientMessageId };
+}
+
+export function attachmentAdmitArgs(
+  data: string,
+  name?: string,
+): Record<string, unknown> {
+  const args: Record<string, unknown> = { data };
+  if (name) args.name = name;
+  return args;
+}
+
+export function attachmentUploadArgs(
+  uploadId: string,
+  data: string,
+  eof: boolean,
+  name?: string,
+): Record<string, unknown> {
+  const args: Record<string, unknown> = {
+    upload_id: uploadId,
+    data,
+    eof,
+  };
+  if (name) args.name = name;
+  return args;
 }
 
 export function approvalDecideArgs(

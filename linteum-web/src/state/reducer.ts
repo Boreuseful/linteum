@@ -1871,7 +1871,10 @@ export function reduce(state: AppState, action: Action): Reduced {
     case "intent/send": {
       if (!state.active) return noEffects(state);
       const text = action.text.trim();
-      if (!text) return noEffects(state);
+      const content = Array.isArray(action.content) && action.content.length > 0
+        ? action.content
+        : undefined;
+      if (!text && !content) return noEffects(state);
       const sessionId = state.active.id;
       return {
         state: { ...state, ui: { ...state.ui, composer: "" } },
@@ -1879,7 +1882,7 @@ export function reduce(state: AppState, action: Action): Reduced {
           {
             type: "command",
             name: "user.message",
-            args: { text },
+            args: content ? { content } : { text },
             sessionId,
             restoreDraft: text,
           },

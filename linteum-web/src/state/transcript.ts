@@ -92,6 +92,7 @@ export function appendUser(items: TranscriptItem[], frame: UserFrame): Transcrip
     ...base(frame, `user-${frame.seq}-${frame.ordinal}`),
     kind: "user",
     text: frame.text,
+    ...(frame.content ? { content: frame.content } : {}),
     clientMessageId: frame.clientMessageId,
     eventId: frame.eventId,
     traceId: frame.traceId,

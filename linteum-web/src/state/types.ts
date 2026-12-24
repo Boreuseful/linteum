@@ -20,6 +20,7 @@ import type {
   ConfigChangedKey,
   SubagentInfo,
   ToolCallInfo,
+  UserContentBlock,
   ViewFrame,
 } from "../protocol/frames";
 
@@ -133,6 +134,7 @@ export interface ItemBase {
 export interface UserItem extends ItemBase {
   kind: "user";
   text: string;
+  content?: UserContentBlock[];
   clientMessageId?: string;
   eventId?: string;
   traceId?: string;
@@ -465,7 +467,7 @@ export type Action =
   | { type: "configuration/conflict"; currentRevision: string | null }
   | { type: "configuration/reset" }
   | { type: "session/childrenLoaded"; parentSessionId: string; sessions: SessionInfo[] }
-  | { type: "intent/send"; text: string }
+  | { type: "intent/send"; text: string; content?: unknown[] }
   | { type: "intent/interrupt" }
   | { type: "intent/compact" }
   | { type: "intent/undoCompaction"; requestId?: string }

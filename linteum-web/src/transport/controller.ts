@@ -13,6 +13,8 @@ import {
   SUBSCRIBE_TIMEOUT_MS,
 } from "../config";
 import {
+  attachmentAdmitArgs,
+  attachmentUploadArgs,
   parseCompactResult,
   parseConfigGetResult,
   parseConfigSetResult,
@@ -49,6 +51,28 @@ import { workspaceProvider } from "../workspace";
 import { GatewayClient, type ClientStatus } from "./client";
 import { HydrationBuffer, isHydrationFrame } from "./hydration";
 
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    const slice = bytes.subarray(offset, offset + chunk);
+    let part = "";
+    for (let index = 0; index < slice.length; index += 1) {
+      part += String.fromCharCode(slice[index]);
+    }
+    binary += part;
+  }
+  return btoa(binary);
+}
+
+function errorInfoOf(error: unknown): ErrorInfo {
+  return error instanceof GatewayCommandError
+    ? error.errorInfo
+    : localError(
+        "E_CLIENT",
+        error instanceof Error ? error.message : String(error),
+      );
+}
 function defined<T>(value: T | null): value is T {
   return value !== null;
 }
@@ -556,6 +580,123 @@ export class GatewayController {
 
   sendMessage(text: string): void {
     store.dispatch({ type: "intent/send", text });
+  }
+
+  async admitImage(
+    sessionId: string,
+    bytes: Uint8Array,
+    name?: string,
+  ): Promise<{ attachment?: Record<string, unknown>; error?: ErrorInfo }> {
+    const limits = store.getState().connection.limits;
+    const maxCommand = Number(limits.max_command_bytes ?? 262_144);
+    const base64 = bytesToBase64(bytes);
+    try {
+      if (base64.length + 1024 <= maxCommand) {
+        const result = await this.client.call(
+          "attachment.admit",
+          attachmentAdmitArgs(base64, name),
+          { sessionId, timeoutMs: COMMAND_TIMEOUT_MS },
+        );
+        const attachment = asRecord(result.result.attachment);
+        if (!attachment) {
+          return {
+            error: localError("E_PROTOCOL", "attachment.admit returned no attachment"),
+          };
+        }
+        return { attachment };
+      }
+      const chunkSize = Math.max(1024, Math.floor(((maxCommand - 4096) * 3) / 4));
+      const uploadId = newEnvelopeId("up");
+      let attachment: Record<string, unknown> | null = null;
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        const chunk = bytes.subarray(offset, offset + chunkSize);
+        const eof = offset + chunk.length >= bytes.length;
+        const result = await this.client.call(
+          "attachment.upload",
+          attachmentUploadArgs(
+            uploadId,
+            bytesToBase64(chunk),
+            eof,
+            offset === 0 ? name : undefined,
+          ),
+          { sessionId, timeoutMs: COMMAND_TIMEOUT_MS },
+        );
+        if (eof) {
+          attachment = asRecord(result.result.attachment);
+        }
+      }
+      if (!attachment) {
+        return {
+          error: localError("E_PROTOCOL", "attachment.upload returned no attachment"),
+        };
+      }
+      return { attachment };
+    } catch (error) {
+      return { error: errorInfoOf(error) };
+    }
+  }
+
+  async sendImagesMessage(
+    text: string,
+    files: File[],
+  ): Promise<{ ok: boolean; error?: ErrorInfo }> {
+    const state = store.getState();
+    const active = state.active;
+    if (!active) {
+      return { ok: false, error: localError("E_BAD_FRAME", "no active session") };
+    }
+    if (!state.connection.features.includes("attachments.user")) {
+      const error = localError(
+        "E_IMAGE_UNSUPPORTED",
+        "gateway does not support user image uploads",
+      );
+      store.dispatch({
+        type: "gateway/commandFailed",
+        name: "attachment.admit",
+        error,
+        draftText: text,
+        sessionId: active.id,
+      });
+      return { ok: false, error };
+    }
+    const blocks: Record<string, unknown>[] = [];
+    for (const file of files) {
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } catch (error) {
+        const info = errorInfoOf(error);
+        store.dispatch({
+          type: "gateway/commandFailed",
+          name: "attachment.admit",
+          error: info,
+          draftText: text,
+          sessionId: active.id,
+        });
+        return { ok: false, error: info };
+      }
+      const admitted = await this.admitImage(active.id, bytes, file.name);
+      if (admitted.error || !admitted.attachment) {
+        const info =
+          admitted.error ??
+          localError("E_PROTOCOL", "attachment admission returned no attachment");
+        store.dispatch({
+          type: "gateway/commandFailed",
+          name: "attachment.admit",
+          error: info,
+          draftText: text,
+          sessionId: active.id,
+        });
+        return { ok: false, error: info };
+      }
+      blocks.push(admitted.attachment);
+    }
+    const content: unknown[] = [];
+    const trimmed = text.trim();
+    if (trimmed) content.push({ type: "text", text: trimmed });
+    content.push(...blocks);
+    store.dispatch({ type: "intent/send", text: trimmed, content });
+    return { ok: true };
   }
 
   interrupt(): void {
