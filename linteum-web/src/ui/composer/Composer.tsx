@@ -20,6 +20,7 @@ import {
   type SlashCommand,
   type SlashCommandContext,
 } from "./SlashMenu";
+import { UploadProgress } from "./UploadProgress";
 
 const IMAGE_TYPES = new Set([
   "image/png",
@@ -44,9 +45,11 @@ export function Composer() {
   const [activeIndex, setActiveIndex] = useState(0);
   const [images, setImages] = useState<PendingImage[]>([]);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<Record<string, number>>({});
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
   const imagesRef = useRef<PendingImage[]>([]);
+  const uploadAbortRef = useRef<AbortController | null>(null);
   imagesRef.current = images;
   const gate = canRequestCompaction(state);
   const canImages = state.connection.features.includes("attachments.user");
@@ -105,6 +108,7 @@ export function Composer() {
 
   const addFiles = (fileList: FileList | File[] | null) => {
     if (!fileList) return;
+    if (uploading) return;
     if (!canImages) {
       setUploadError(strings.composer.attachUnavailable);
       return;
@@ -172,12 +176,23 @@ export function Composer() {
       if (removed) URL.revokeObjectURL(removed.url);
       return current.filter((image) => image.id !== id);
     });
+    setUploadProgress((current) => {
+      if (!(id in current)) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
   };
 
   const clearImages = () => {
     for (const image of imagesRef.current) URL.revokeObjectURL(image.url);
     setImages([]);
+    setUploadProgress({});
     setUploadError(null);
+  };
+
+  const cancelUpload = () => {
+    uploadAbortRef.current?.abort();
   };
 
   const send = async () => {
@@ -198,18 +213,45 @@ export function Composer() {
       }
       setUploading(true);
       setUploadError(null);
-      const result = await controller.sendImagesMessage(
-        trimmed,
-        images.map((image) => image.file),
+      const pending = images;
+      const uploadController = new AbortController();
+      uploadAbortRef.current = uploadController;
+      setUploadProgress(
+        Object.fromEntries(pending.map((image) => [image.id, 0])),
       );
-      setUploading(false);
-      if (!result.ok) {
-        setUploadError(
-          result.error?.message || strings.composer.imageUploadFailed,
+      try {
+        const result = await controller.sendImagesMessage(
+          trimmed,
+          pending.map((image) => image.file),
+          {
+            onProgress: (index, fraction) => {
+              const id = pending[index]?.id;
+              if (!id) return;
+              const value = Math.max(0, Math.min(1, fraction));
+              setUploadProgress((current) => {
+                if ((current[id] ?? 0) >= value) return current;
+                return { ...current, [id]: value };
+              });
+            },
+            signal: uploadController.signal,
+          },
         );
-        return;
+        if (result.ok) {
+          clearImages();
+          return;
+        }
+        setUploadProgress({});
+        if (result.error?.code !== "E_CANCELLED") {
+          setUploadError(
+            result.error?.message || strings.composer.imageUploadFailed,
+          );
+        }
+      } finally {
+        if (uploadAbortRef.current === uploadController) {
+          uploadAbortRef.current = null;
+        }
+        setUploading(false);
       }
-      clearImages();
       return;
     }
 
@@ -293,7 +335,12 @@ export function Composer() {
         <div className="composer-attachments">
           {images.map((image) => (
             <div className="composer-attachment" key={image.id}>
-              <img src={image.url} alt={image.file.name} />
+              <div className="composer-attachment-thumb">
+                <img src={image.url} alt={image.file.name} />
+                {uploading ? (
+                  <UploadProgress progress={uploadProgress[image.id] ?? 0} />
+                ) : null}
+              </div>
               <span className="composer-attachment-name">{image.file.name}</span>
               <button
                 type="button"
@@ -353,6 +400,15 @@ export function Composer() {
                 : strings.chat.waitingForGateway}
         </span>
         <span className="composer-bar-spacer" />
+        {uploading ? (
+          <button
+            type="button"
+            className="composer-stop"
+            onClick={cancelUpload}
+          >
+            {strings.composer.cancelUpload}
+          </button>
+        ) : null}
         {busy ? (
           <button className="composer-stop" onClick={() => controller.interrupt()}>
             <Square size={12} fill="currentColor" /> {strings.composer.stop}

@@ -73,6 +73,10 @@ function errorInfoOf(error: unknown): ErrorInfo {
         error instanceof Error ? error.message : String(error),
       );
 }
+
+function cancelledError(): ErrorInfo {
+  return localError("E_CANCELLED", "image upload cancelled");
+}
 function defined<T>(value: T | null): value is T {
   return value !== null;
 }
@@ -586,16 +590,23 @@ export class GatewayController {
     sessionId: string,
     bytes: Uint8Array,
     name?: string,
+    options: {
+      onProgress?: (fraction: number) => void;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{ attachment?: Record<string, unknown>; error?: ErrorInfo }> {
+    const { onProgress, signal } = options;
+    if (signal?.aborted) return { error: cancelledError() };
     const limits = store.getState().connection.limits;
     const maxCommand = Number(limits.max_command_bytes ?? 262_144);
     const base64 = bytesToBase64(bytes);
+    onProgress?.(0);
     try {
       if (base64.length + 1024 <= maxCommand) {
         const result = await this.client.call(
           "attachment.admit",
           attachmentAdmitArgs(base64, name),
-          { sessionId, timeoutMs: COMMAND_TIMEOUT_MS },
+          { sessionId, timeoutMs: COMMAND_TIMEOUT_MS, signal },
         );
         const attachment = asRecord(result.result.attachment);
         if (!attachment) {
@@ -603,12 +614,15 @@ export class GatewayController {
             error: localError("E_PROTOCOL", "attachment.admit returned no attachment"),
           };
         }
+        if (signal?.aborted) return { error: cancelledError() };
+        onProgress?.(1);
         return { attachment };
       }
       const chunkSize = Math.max(1024, Math.floor(((maxCommand - 4096) * 3) / 4));
       const uploadId = newEnvelopeId("up");
       let attachment: Record<string, unknown> | null = null;
       for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        if (signal?.aborted) return { error: cancelledError() };
         const chunk = bytes.subarray(offset, offset + chunkSize);
         const eof = offset + chunk.length >= bytes.length;
         const result = await this.client.call(
@@ -619,11 +633,15 @@ export class GatewayController {
             eof,
             offset === 0 ? name : undefined,
           ),
-          { sessionId, timeoutMs: COMMAND_TIMEOUT_MS },
+          { sessionId, timeoutMs: COMMAND_TIMEOUT_MS, signal },
         );
         if (eof) {
           attachment = asRecord(result.result.attachment);
         }
+        if (signal?.aborted) return { error: cancelledError() };
+        onProgress?.(
+          bytes.length === 0 ? 1 : Math.min(1, (offset + chunk.length) / bytes.length),
+        );
       }
       if (!attachment) {
         return {
@@ -639,7 +657,13 @@ export class GatewayController {
   async sendImagesMessage(
     text: string,
     files: File[],
+    options: {
+      onProgress?: (index: number, fraction: number) => void;
+      signal?: AbortSignal;
+    } = {},
   ): Promise<{ ok: boolean; error?: ErrorInfo }> {
+    const { onProgress, signal } = options;
+    if (signal?.aborted) return { ok: false, error: cancelledError() };
     const state = store.getState();
     const active = state.active;
     if (!active) {
@@ -660,7 +684,11 @@ export class GatewayController {
       return { ok: false, error };
     }
     const blocks: Record<string, unknown>[] = [];
-    for (const file of files) {
+    for (let index = 0; index < files.length; index += 1) {
+      if (signal?.aborted) return { ok: false, error: cancelledError() };
+      const file = files[index];
+      if (!file) continue;
+      onProgress?.(index, 0);
       let bytes: Uint8Array;
       try {
         bytes = new Uint8Array(await file.arrayBuffer());
@@ -675,7 +703,20 @@ export class GatewayController {
         });
         return { ok: false, error: info };
       }
-      const admitted = await this.admitImage(active.id, bytes, file.name);
+      if (signal?.aborted) return { ok: false, error: cancelledError() };
+      const admitted = await this.admitImage(active.id, bytes, file.name, {
+        onProgress: (fraction) => onProgress?.(index, fraction),
+        signal,
+      });
+      if (admitted.error?.code === "E_CANCELLED" || signal?.aborted) {
+        return {
+          ok: false,
+          error:
+            admitted.error?.code === "E_CANCELLED"
+              ? admitted.error
+              : cancelledError(),
+        };
+      }
       if (admitted.error || !admitted.attachment) {
         const info =
           admitted.error ??
@@ -689,8 +730,10 @@ export class GatewayController {
         });
         return { ok: false, error: info };
       }
+      onProgress?.(index, 1);
       blocks.push(admitted.attachment);
     }
+    if (signal?.aborted) return { ok: false, error: cancelledError() };
     const content: unknown[] = [];
     const trimmed = text.trim();
     if (trimmed) content.push({ type: "text", text: trimmed });

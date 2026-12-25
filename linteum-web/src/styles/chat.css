@@ -755,11 +755,57 @@
   background: var(--surface-2);
 }
 
+.composer-attachment-thumb {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
 .composer-attachment img {
+  display: block;
   width: 36px;
   height: 36px;
   object-fit: cover;
   border-radius: 4px;
+}
+
+.composer-upload-progress {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  background: rgba(10, 14, 20, 0.55);
+  color: #fff;
+}
+
+.composer-upload-progress svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+
+.composer-upload-track {
+  stroke: rgba(255, 255, 255, 0.35);
+}
+
+.composer-upload-ring {
+  stroke: var(--accent, #6ea8fe);
+  transition: stroke-dashoffset 120ms linear;
+}
+
+.composer-upload-percent {
+  position: relative;
+  font-size: 9px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 .composer-attachment-name {
