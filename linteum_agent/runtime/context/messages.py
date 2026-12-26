@@ -9,7 +9,11 @@ import hashlib
 import json
 from typing import Sequence
 
-from ..llm.canonical import estimate_tokens
+from ..llm.canonical import (
+    estimate_image_tokens,
+    estimate_tokens,
+    is_image_part,
+)
 
 
 def canonical_json(value) -> str:
@@ -20,15 +24,42 @@ def canonical_json(value) -> str:
 def estimate_content_tokens(content) -> int:
     """Price one message ``content`` value (spec §6.1).
 
-    ``str`` is priced directly, ``None`` is free, structured content is priced
-    through canonical JSON, and any other scalar falls back to ``str(value)``.
+    Plain strings and text-only structured content keep the historical
+    canonical-JSON pricing.  A list containing image blocks prices each image
+    through the shared fixed estimator and its text blocks as ordinary text.
     """
     if content is None:
         return 0
     if isinstance(content, str):
         return estimate_tokens(content)
-    if isinstance(content, (dict, list)):
+    if isinstance(content, dict):
+        if is_image_part(content):
+            return estimate_image_tokens(content)
         return estimate_tokens(canonical_json(content))
+    if isinstance(content, list):
+        if not any(is_image_part(part) for part in content):
+            return estimate_tokens(canonical_json(content))
+        text = "".join(
+            part["text"] for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        )
+        total = estimate_tokens(text)
+        other: list = []
+        for part in content:
+            if is_image_part(part):
+                total += estimate_image_tokens(part)
+            elif isinstance(part, dict) and part.get("type") == "text" \
+                    and isinstance(part.get("text"), str):
+                continue
+            elif isinstance(part, str):
+                text_extra = part
+                total += estimate_tokens(text_extra)
+            else:
+                other.append(part)
+        if other:
+            total += estimate_tokens(canonical_json(other))
+        return total
     return estimate_tokens(str(content))
 
 

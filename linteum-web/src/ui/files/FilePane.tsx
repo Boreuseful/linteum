@@ -14,9 +14,9 @@ import {
 import { PanelEmpty, PanelLoading } from "../common/EmptyState";
 import { formatBytes } from "../common/format";
 import { FileExplorer } from "./FileExplorer";
+import { ImagePreview } from "./ImagePreview";
 import { MarkdownFilePreview } from "./MarkdownFilePreview";
 import { PdfPreview } from "./PdfPreview";
-import { SvgPreview } from "./SvgPreview";
 import { highlightFile } from "./highlight";
 import {
   filePreviewKind,
@@ -71,7 +71,7 @@ function CsvPreview({
 /**
  * Independent right-hand file sidebar: one tab per opened workspace file,
  * close to VS Code. The browse button opens an explorer that expands workspace
- * folders in place; SVG, PDF and CSV files get dedicated previews.
+ * folders in place; images, SVG, PDF and CSV files get dedicated previews.
  */
 export function FilePane() {
   const strings = useStrings();
@@ -87,6 +87,7 @@ export function FilePane() {
   const [listLoading, setListLoading] = useState(false);
   const [listError, setListError] = useState<string | null>(null);
   const [svgBroken, setSvgBroken] = useState(false);
+  const [imageBroken, setImageBroken] = useState(false);
 
   useEffect(() => {
     if (!root || !workspaceProvider.isAvailable()) {
@@ -146,10 +147,15 @@ export function FilePane() {
     active && kind === "pdf"
       ? workspaceProvider.rawUrl(active.root, active.path)
       : null;
+  const imageUrl =
+    active && kind === "image"
+      ? workspaceProvider.rawUrl(active.root, active.path)
+      : null;
 
   useEffect(() => {
     setSvgBroken(false);
-  }, [active?.path, active?.text]);
+    setImageBroken(false);
+  }, [active?.path, active?.root, active?.text]);
 
   const openPath = (entry: { path: string; name: string }) => {
     store.dispatch({
@@ -170,7 +176,7 @@ export function FilePane() {
             ? strings.sidebar.loading
             : active
               ? `${formatBytes(active.size)}${
-                  active.truncated && kind !== "pdf"
+                  active.truncated && kind !== "pdf" && kind !== "image"
                     ? ` · ${strings.sidebar.truncated}`
                     : ""
                 }`
@@ -287,6 +293,20 @@ export function FilePane() {
                 ) : (
                   <PanelEmpty>{strings.files.pdfUnavailable}</PanelEmpty>
                 )
+              ) : kind === "image" ? (
+                imageUrl ? (
+                  imageBroken ? (
+                    <PanelEmpty>{strings.files.imageFailed}</PanelEmpty>
+                  ) : (
+                    <ImagePreview
+                      src={imageUrl}
+                      name={active.name}
+                      onError={() => setImageBroken(true)}
+                    />
+                  )
+                ) : (
+                  <PanelEmpty>{strings.files.imageUnavailable}</PanelEmpty>
+                )
               ) : active.binary ? (
                 <PanelEmpty>
                   {strings.sidebar.binaryFile} · {formatBytes(active.size)}
@@ -306,9 +326,10 @@ export function FilePane() {
                       </pre>
                     </>
                   ) : (
-                    <SvgPreview
+                    <ImagePreview
                       src={svgUrl}
                       name={active.name}
+                      vector
                       onError={() => setSvgBroken(true)}
                     />
                   )

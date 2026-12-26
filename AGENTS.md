@@ -116,6 +116,39 @@ change requires breaking one, stop and redesign the change.
   provider, and a half-recorded spawn is paired as interrupted. The configured
   `agent.subagents.tool_name` is reserved at assembly and is never registered
   in a child's tool table (`max_depth=1`).
+- Image input (Phase 1, tools loading only): `agent.images.enabled` defaults
+  **off**; when enabled and the artifact store is available, `AgentHost`
+  registers the reserved `read_image` tool. The tool table is static — a
+  call-time route gate checks the pinned route (else the selected profile's
+  primary adapter) for `Capabilities.input_modalities` containing `"image"`.
+  Image bytes are validated by header/limits only (PNG/JPEG/WebP/GIF, no
+  decode/resize) and stored in the existing content-addressed `ArtifactStore`
+  (`art:<sha256>`); events/state/checkpoints carry only refs + metadata
+  (`ToolContent` → `tool.call.completed.content`). `ToolRuntime` validates
+  strict 64-hex refs, positive metadata, existence, and `INLINE_LIMIT`.
+  `LLMExecutor` projects per candidate route (vision keeps; explicit text-only
+  replaces a stable placeholder without reading bytes; undeclared/other-role
+  images fail `UNSUPPORTED`), hydrates bytes only after a cache miss, and
+  treats missing/corrupt attachments as terminal `llm.failed`
+  (`E_IMAGE_UNAVAILABLE`/`E_IMAGE_INVALID`, no retry/fallback). Adapters are the
+  only place that encode base64/data URIs: OpenAI/DeepSeek default to a
+  request-local synthetic user image message after a tool batch unless
+  `tool_result_images=True`; Anthropic defaults to native `tool_result` images.
+  Image token pricing is the fixed shared `IMAGE_TOKEN_ESTIMATE = 512`.
+  Phase 2 adds user-uploaded images (`attachments.user` feature):
+  `attachment.admit` (single base64 image) and `attachment.upload`
+  (client-chunked, connection/session-scoped in-memory uploads) admit through
+  `AgentHost.admit_user_image`; `user.message` accepts `content` blocks
+  (text+image, strict `art:` refs, no base64/paths) and stores user content
+  lists in state; only `user`/`tool` roles may carry images (instruction
+  messages rejected). Admission and user-message commit require the effective
+  route not to be explicitly text-only; undeclared routes are allowed at
+  admission and fail `UNSUPPORTED` at request projection. Adapters serialize
+  user images inline (OpenAI Chat/Responses data URI, Anthropic base64).
+  Limits: `max_images_per_user_message` / `max_user_message_image_bytes`;
+  no new WAL event types or state fields, no local transform/scaling, no
+  persistent offload, UI image display is limited to Web thumbnails via
+  `artifact.read`, no attachment GC; startup/restore/replay never read bytes.
 - Context compaction: unsupported compaction state is rejected, never migrated
   or silently degraded. A checkpoint with `schema=1` or no `schema` raises
   `LegacyCompactionStateError`; a WAL with unsupported compaction events fails

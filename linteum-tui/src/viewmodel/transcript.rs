@@ -104,6 +104,8 @@ pub enum Item {
 pub struct UserItem {
     pub client_message_id: Option<String>,
     pub text: String,
+    /// Display labels for image blocks in this message (`name` or ref).
+    pub images: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]

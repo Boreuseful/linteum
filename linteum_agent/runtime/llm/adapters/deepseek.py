@@ -143,7 +143,14 @@ class DeepSeekAdapter(OpenAIAdapter):
         messages = body.get("messages")
         if not messages:
             return
-        for original, encoded in zip(req.messages, messages):
+        # Synthetic user image messages can sit between the original messages,
+        # so pair assistant bodies by order instead of zipping every message.
+        originals = [m for m in req.messages if m.role == "assistant"]
+        encoded_assistants = [
+            message for message in messages
+            if isinstance(message, dict) and message.get("role") == "assistant"
+        ]
+        for original, encoded in zip(originals, encoded_assistants):
             reasoning = getattr(original, "reasoning", None)
-            if encoded.get("role") == "assistant" and reasoning:
+            if reasoning:
                 encoded.setdefault("reasoning_content", reasoning)

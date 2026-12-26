@@ -99,8 +99,8 @@ read-only bridge in `vite.config.ts`:
 - `GET /demo-api/workspace/files?root=...`
 - `GET /demo-api/workspace/file?root=...&path=...`
 - `GET /demo-api/workspace/raw?root=...&path=...` (raw bytes with HTTP
-  byte-range/`206` support for the browser-native PDF viewer; 32 MB cap instead
-  of the 256 KB text cap)
+  byte-range/`206` support for the browser-native PDF viewer and image
+  previews; 32 MB cap instead of the 256 KB text cap)
 
 It is `apply: "serve"` only, reads at most 256 KB per text file, resolves
 `realpath` and rejects paths outside the session workspace. Swap the provider in
@@ -124,7 +124,7 @@ The UI is mouse-first; these are accelerators, not the only path.
 | `Esc` | Close the current dialog; on Settings, go back to chat |
 
 In the slash menu, `Up`/`Down` move the selection, `Enter`/`Tab` run the command,
-and `Esc` closes the menu. In SVG previews, `+`/`-`/`0` zoom and drag pans.
+and `Esc` closes the menu. In image previews, `+`/`-`/`0` zoom and drag pans.
 
 ## Slash commands
 

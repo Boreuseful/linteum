@@ -603,9 +603,29 @@ fn apply_snapshot(state: &mut TuiState, frame: &Frame, replay: bool) {
 fn apply_user_message(state: &mut TuiState, frame: &Frame) {
     let text = str_field(&frame.payload, "text").unwrap_or("").to_owned();
     let client_message_id = str_field(&frame.payload, "client_message_id").map(str::to_owned);
+    let images = frame
+        .payload
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("image"))
+                .map(|part| {
+                    part.get("name")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .or_else(|| part.get("ref").and_then(Value::as_str))
+                        .unwrap_or("image")
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     state.transcript.items.push(Item::User(UserItem {
         client_message_id,
         text,
+        images,
     }));
     let pending = std::mem::take(&mut state.pending_instructions);
     for instruction in pending {

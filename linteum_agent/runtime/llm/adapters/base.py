@@ -21,24 +21,31 @@ Two seams keep everything testable offline:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
+from dataclasses import replace
 from typing import Any, AsyncIterator, Optional
 
 from ..canonical import (
     Capabilities,
     CanonicalError,
     Cost,
+    DocPart,
     Health,
+    ImagePart,
     LlmChunk,
     LlmMessage,
     LlmRequest,
     LlmResponse,
     TextPart,
     Usage,
+    estimate_image_tokens,
     estimate_tokens,
 )
+from ..errors import UnsupportedCapability
 from ..pricing import DEFAULT_PRICING, cost_for
+from ...images.model import describe_image_block
 
 #: Keyword hints that turn a generic 400 into CONTEXT_OVERFLOW (§41.1).
 OVERFLOW_HINTS = (
@@ -86,20 +93,96 @@ def function_of(tool: dict) -> dict:
 # Canonical message -> provider payloads
 # ---------------------------------------------------------------------------
 
-def to_openai_message(message: LlmMessage) -> dict:
-    """canonical message -> OpenAI Chat Completions message."""
+def _has_image(parts) -> bool:
+    return any(isinstance(part, ImagePart) for part in parts)
+
+
+def _image_data(image_data: Optional[dict], part: ImagePart) -> Optional[bytes]:
+    if not image_data:
+        return None
+    data = image_data.get(part.ref)
+    return bytes(data) if isinstance(data, (bytes, bytearray)) else None
+
+
+def _data_uri(part: ImagePart, data: bytes) -> str:
+    encoded = base64.b64encode(data).decode("ascii")
+    return f"data:{part.mime};base64,{encoded}"
+
+
+def _ensure_message_role(message: LlmMessage) -> None:
+    if message.role not in ("user", "tool") and _has_image(message.parts):
+        raise UnsupportedCapability(
+            "image content is only supported in user or tool messages"
+        )
+    if any(isinstance(part, DocPart) for part in message.parts):
+        raise UnsupportedCapability("document content blocks are not supported")
+
+
+def _render_parts(message: LlmMessage, image_data: Optional[dict]) -> list:
+    """Return ordered ``("text", str)`` / ``("image", ImagePart, bytes|None)``.
+
+    A deterministic description is inserted before an image unless an adjacent
+    preceding text block already contains that exact description.
+    """
+    rendered: list = []
+    recent_text: list[str] = []
+    for part in message.parts:
+        if isinstance(part, TextPart):
+            rendered.append(("text", part.text))
+            recent_text.append(part.text)
+        elif isinstance(part, ImagePart):
+            description = describe_image_block(part)
+            if description not in "".join(recent_text):
+                rendered.append(("text", description))
+            rendered.append((
+                "image", part, _image_data(image_data, part),
+            ))
+            recent_text = []
+        else:
+            raise UnsupportedCapability("document content blocks are not supported")
+    return rendered
+
+
+def _image_parts(message: LlmMessage) -> list:
+    return [part for part in message.parts if isinstance(part, ImagePart)]
+
+
+def _openai_content_blocks(message: LlmMessage, image_data: Optional[dict]) -> list:
+    blocks: list = []
+    for item in _render_parts(message, image_data):
+        if item[0] == "text":
+            blocks.append({"type": "text", "text": item[1]})
+            continue
+        _, part, data = item
+        if data is None:  # preview-only placeholder; never sent by astream
+            blocks.append({"type": "text", "text": f"[image: {part.ref}]"})
+        else:
+            blocks.append({
+                "type": "image_url",
+                "image_url": {"url": _data_uri(part, data)},
+            })
+    return blocks
+
+
+def _responses_content_blocks(message: LlmMessage, image_data: Optional[dict]) -> list:
+    blocks: list = []
+    for item in _render_parts(message, image_data):
+        if item[0] == "text":
+            blocks.append({"type": "input_text", "text": item[1]})
+            continue
+        _, part, data = item
+        if data is None:
+            blocks.append({"type": "input_text", "text": f"[image: {part.ref}]"})
+        else:
+            blocks.append({
+                "type": "input_image",
+                "image_url": _data_uri(part, data),
+            })
+    return blocks
+
+
+def _base_message_fields(message: LlmMessage) -> dict:
     data: dict = {"role": message.role}
-    has_media = any(not isinstance(p, TextPart) for p in message.parts)
-    if not has_media:
-        data["content"] = message.text
-    else:
-        content: list = []
-        for part in message.parts:
-            if isinstance(part, TextPart):
-                content.append({"type": "text", "text": part.text})
-            else:
-                content.append({"type": "image_url", "image_url": {"url": part.ref}})
-        data["content"] = content
     if message.tool_calls:
         data["tool_calls"] = [
             {
@@ -117,13 +200,46 @@ def to_openai_message(message: LlmMessage) -> dict:
     return data
 
 
-def to_responses_input(message: LlmMessage) -> list:
+def to_openai_message(
+    message: LlmMessage,
+    *,
+    image_data: Optional[dict] = None,
+    tool_result_images: bool = False,
+) -> dict:
+    """canonical message -> OpenAI Chat Completions message."""
+    _ensure_message_role(message)
+    data = _base_message_fields(message)
+    has_image = _has_image(message.parts)
+    if not has_image:
+        data["content"] = message.text
+        return data
+    if message.role == "tool" and not tool_result_images:
+        # Default OpenAI strategy: keep text in the tool message; the request
+        # builder appends one synthetic user image message after the batch.
+        data["content"] = message.text
+        return data
+    data["content"] = _openai_content_blocks(message, image_data)
+    return data
+
+
+def to_responses_input(
+    message: LlmMessage,
+    *,
+    image_data: Optional[dict] = None,
+    tool_result_images: bool = False,
+) -> list:
     """canonical message -> OpenAI Responses API ``input`` items."""
+    _ensure_message_role(message)
     if message.role == "tool":
+        has_image = _has_image(message.parts)
+        if has_image and tool_result_images:
+            output = _responses_content_blocks(message, image_data)
+        else:
+            output = message.text
         return [{
             "type": "function_call_output",
             "call_id": message.tool_call_id,
-            "output": message.text,
+            "output": output,
         }]
     if message.role == "assistant":
         items: list = []
@@ -144,29 +260,64 @@ def to_responses_input(message: LlmMessage) -> list:
             for call in message.tool_calls
         )
         return items or [{"role": "assistant", "content": ""}]
-    has_media = any(not isinstance(p, TextPart) for p in message.parts)
-    if not has_media:
-        return [{"role": message.role, "content": message.text}]
-    content: list = []
-    for part in message.parts:
-        if isinstance(part, TextPart):
-            content.append({"type": "input_text", "text": part.text})
+    if message.role == "user" and _has_image(message.parts):
+        return [{
+            "role": "user",
+            "content": _responses_content_blocks(message, image_data),
+        }]
+    return [{"role": message.role, "content": message.text}]
+
+
+def _anthropic_image_block(part: ImagePart, data: Optional[bytes]) -> dict:
+    if data is None:
+        return {"type": "text", "text": f"[image: {part.ref}]"}
+    return {
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": part.mime,
+            "data": base64.b64encode(data).decode("ascii"),
+        },
+    }
+
+
+def _anthropic_content_blocks(message: LlmMessage, image_data: Optional[dict]) -> list:
+    blocks: list = []
+    for item in _render_parts(message, image_data):
+        if item[0] == "text":
+            blocks.append({"type": "text", "text": item[1]})
         else:
-            content.append({"type": "input_image", "image_url": part.ref})
-    return [{"role": message.role, "content": content}]
+            _, part, data = item
+            blocks.append(_anthropic_image_block(part, data))
+    return blocks
 
 
-def to_anthropic_message(message: LlmMessage) -> Optional[dict]:
+def to_anthropic_message(
+    message: LlmMessage,
+    *,
+    image_data: Optional[dict] = None,
+    tool_result_images: bool = True,
+) -> Optional[dict]:
     """canonical message -> Anthropic Messages payload (``system`` handled separately)."""
     if message.role == "system":
+        if any(not isinstance(part, TextPart) for part in message.parts):
+            raise UnsupportedCapability(
+                "image content is only supported in user or tool messages"
+            )
         return None
+    _ensure_message_role(message)
     if message.role == "tool":
+        has_image = _has_image(message.parts)
+        if has_image and tool_result_images:
+            content = _anthropic_content_blocks(message, image_data)
+        else:
+            content = message.text
         return {
             "role": "user",
             "content": [{
                 "type": "tool_result",
                 "tool_use_id": message.tool_call_id,
-                "content": message.text,
+                "content": content,
             }],
         }
     blocks: list = []
@@ -175,14 +326,67 @@ def to_anthropic_message(message: LlmMessage) -> Optional[dict]:
         if message.reasoning_sig:
             block["signature"] = message.reasoning_sig
         blocks.append(block)
-    for part in message.parts:
-        if isinstance(part, TextPart):
-            blocks.append({"type": "text", "text": part.text})
-        else:
-            blocks.append({"type": "image", "source": {"type": "url", "url": part.ref}})
+    if message.role == "user" and _has_image(message.parts):
+        blocks.extend(_anthropic_content_blocks(message, image_data))
+    else:
+        for part in message.parts:
+            if isinstance(part, TextPart):
+                blocks.append({"type": "text", "text": part.text})
+            else:
+                raise UnsupportedCapability(
+                    "image content is only supported in user or tool messages"
+                )
     for call in message.tool_calls:
         blocks.append({"type": "tool_use", "id": call.id, "name": call.name, "input": call.arguments})
     return {"role": "assistant" if message.role == "assistant" else "user", "content": blocks}
+
+
+def make_openai_image_message(parts: list, image_data: Optional[dict]) -> dict:
+    content: list = []
+    for part in parts:
+        content.append({"type": "text", "text": describe_image_block(part)})
+        data = _image_data(image_data, part)
+        if data is None:
+            content.append({"type": "text", "text": f"[image: {part.ref}]"})
+        else:
+            content.append({
+                "type": "image_url",
+                "image_url": {"url": _data_uri(part, data)},
+            })
+    return {"role": "user", "content": content}
+
+
+def make_responses_image_item(parts: list, image_data: Optional[dict]) -> dict:
+    content: list = []
+    for part in parts:
+        content.append({"type": "input_text", "text": describe_image_block(part)})
+        data = _image_data(image_data, part)
+        if data is None:
+            content.append({"type": "input_text", "text": f"[image: {part.ref}]"})
+        else:
+            content.append({
+                "type": "input_image",
+                "image_url": _data_uri(part, data),
+            })
+    return {"role": "user", "content": content}
+
+
+def make_anthropic_image_message(parts: list, image_data: Optional[dict]) -> dict:
+    content: list = []
+    for part in parts:
+        content.append({"type": "text", "text": describe_image_block(part)})
+        content.append(_anthropic_image_block(part, _image_data(image_data, part)))
+    return {"role": "user", "content": content}
+
+
+def ensure_images_hydrated(req: LlmRequest) -> None:
+    """Guard the actual provider call: previews may omit bytes, sends may not."""
+    for message in req.messages:
+        for part in message.parts:
+            if isinstance(part, ImagePart) and part.ref not in req.image_data:
+                raise UnsupportedCapability(
+                    f"image bytes were not hydrated for {part.ref}"
+                )
 
 
 # ---------------------------------------------------------------------------
@@ -208,6 +412,11 @@ class BaseAdapter:
         self.client = client
         self._caps = capabilities_map or {}
         self._default_caps = default_capabilities or Capabilities()
+        if config is not None and getattr(config, "input_modalities", ()):
+            self._default_caps = replace(
+                self._default_caps,
+                input_modalities=frozenset(config.input_modalities),
+            )
         self.pricing = pricing or DEFAULT_PRICING
         provider = getattr(config, "provider", None)
         if provider:
@@ -222,11 +431,22 @@ class BaseAdapter:
         override = self._caps.get(model) or self._caps.get("*")
         return replace_caps(self._default_caps, override) if override else self._default_caps
 
+    def apply_input_modalities(self, modalities) -> None:
+        """Apply a profile's declared input modalities to the default capability."""
+        if modalities:
+            self._default_caps = replace(
+                self._default_caps,
+                input_modalities=frozenset(modalities),
+            )
+
     def count_tokens(self, messages, model: str) -> int:
         """Estimate prompt tokens — must share the estimator with the ContextBuilder (I27)."""
         total = 0
         for message in messages:
             total += estimate_tokens(message.text)
+            for part in message.parts:
+                if isinstance(part, ImagePart):
+                    total += estimate_image_tokens(part)
             if message.reasoning:
                 total += estimate_tokens(message.reasoning)
             for call in message.tool_calls:
@@ -262,6 +482,8 @@ class BaseAdapter:
         """Classify an SDK exception by duck-typing (no SDK import required here)."""
         if isinstance(error, CanonicalError):
             return error
+        if isinstance(error, UnsupportedCapability):
+            return CanonicalError.UNSUPPORTED
         name = type(error).__name__
         status = getattr(error, "status_code", None) or getattr(
             getattr(error, "response", None), "status_code", None

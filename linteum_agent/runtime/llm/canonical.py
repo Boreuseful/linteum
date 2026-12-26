@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum, auto
 from typing import Any, Literal, Optional, Union
 
@@ -59,6 +59,15 @@ class TextPart:
 class ImagePart:
     ref: str          # art: reference — never inline base64
     mime: str
+    #: Optional metadata carried with the reference.  Phase 1 ``read_image``
+    #: always fills these, while old minimal ``{type, ref, mime}`` blocks stay
+    #: valid (compatibility with existing tests and replay).
+    bytes: Optional[int] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    name: Optional[str] = None
+    original_dimensions: Optional[tuple] = None
+    offloaded: Optional[bool] = None
 
 
 @dataclass(frozen=True)
@@ -74,14 +83,41 @@ def to_part_dict(part: ContentPart) -> dict:
     if isinstance(part, TextPart):
         return {"type": "text", "text": part.text}
     if isinstance(part, ImagePart):
-        return {"type": "image", "ref": part.ref, "mime": part.mime}
+        data = {"type": "image", "ref": part.ref, "mime": part.mime}
+        if part.bytes is not None:
+            data["bytes"] = part.bytes
+        if part.width is not None:
+            data["width"] = part.width
+        if part.height is not None:
+            data["height"] = part.height
+        if part.name is not None:
+            data["name"] = part.name
+        if part.original_dimensions is not None:
+            data["original_dimensions"] = list(part.original_dimensions)
+        if part.offloaded is not None:
+            data["offloaded"] = part.offloaded
+        return data
     return {"type": "doc", "ref": part.ref, "mime": part.mime}
 
 
 def part_from_dict(data: dict) -> ContentPart:
     kind = data.get("type")
     if kind == "image":
-        return ImagePart(ref=data["ref"], mime=data["mime"])
+        original = data.get("original_dimensions")
+        if isinstance(original, (list, tuple)):
+            original = tuple(original)
+        else:
+            original = None
+        return ImagePart(
+            ref=data["ref"],
+            mime=data["mime"],
+            bytes=_opt_int(data.get("bytes")),
+            width=_opt_int(data.get("width")),
+            height=_opt_int(data.get("height")),
+            name=data.get("name") if isinstance(data.get("name"), str) else None,
+            original_dimensions=original,
+            offloaded=data.get("offloaded") if isinstance(data.get("offloaded"), bool) else None,
+        )
     if kind == "doc":
         return DocPart(ref=data["ref"], mime=data["mime"])
     return TextPart(text=data.get("text", ""))
@@ -181,6 +217,13 @@ class LlmRequest:
     # synthetic call ids (§37.4) and intentionally EXCLUDED from ``to_dict`` so it
     # never perturbs the idempotency key (I28).
     request_id: Optional[str] = None
+    # Live-only attachment bytes keyed by ``art:`` reference.  Never serialised,
+    # never part of the cache key or events/state, and excluded from equality.
+    image_data: dict = field(default_factory=dict, compare=False, repr=False)
+
+    def resolve_image(self, ref: str) -> Optional[bytes]:
+        """Return hydrated bytes for ``ref`` when this is a live request."""
+        return self.image_data.get(ref)
 
     def to_dict(self) -> dict:
         return {
@@ -327,6 +370,13 @@ class Capabilities:
     stream_partial_json_args: bool = True
     reasoning_history_policy: str = "strip"     # strip | keep | summarize
     pricing_version: str = ""
+    #: ``None`` = undeclared; ``frozenset({"text"})`` = explicitly text only;
+    #: ``frozenset({"text", "image"})`` = explicitly accepts image input.
+    input_modalities: Optional[frozenset] = None
+    #: Whether image blocks may appear natively inside tool result messages on
+    #: this exact route.  ``False`` makes adapters use a request-local synthetic
+    #: user image message after the consecutive tool-result batch.
+    tool_result_images: bool = False
 
 
 @dataclass(frozen=True)
@@ -418,5 +468,24 @@ def estimate_tokens(text: str) -> int:
     if not text:
         return 0
     return max(1, math.ceil(len(text) / 4))
+
+
+#: Fixed image-price heuristic (Phase 1).  A module constant rather than user
+#: configuration keeps persisted reduction records and replay stable.
+IMAGE_TOKEN_ESTIMATE = 512
+
+
+def is_image_part(part: Any) -> bool:
+    """True for a canonical :class:`ImagePart` or an image content-part dict."""
+    if isinstance(part, ImagePart):
+        return True
+    return isinstance(part, dict) and part.get("type") == "image"
+
+
+def estimate_image_tokens(part: Any) -> int:
+    """Price one image block — the single shared image estimator (I27)."""
+    if not is_image_part(part):
+        return 0
+    return IMAGE_TOKEN_ESTIMATE
 
 

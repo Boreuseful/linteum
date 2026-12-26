@@ -85,6 +85,10 @@ class LLMConfig:
     top_p: Optional[float] = None
     reasoning_effort: Optional[str] = None
     thinking: Optional[bool] = None
+    #: Declared input modalities for this exact profile/fallback route.
+    #: Empty tuple = undeclared; ``("text",)`` = explicitly text-only;
+    #: ``("text", "image")`` = explicitly accepts image input.
+    input_modalities: tuple[str, ...] = ()
 
     # -- resolution ---------------------------------------------------------
     @property
@@ -113,6 +117,26 @@ class LLMConfig:
         return replace(self, **kw)
 
 
+_INPUT_MODALITIES = frozenset({"text", "image"})
+
+
+def validate_input_modalities(values) -> None:
+    """Validate a profile/fallback ``input_modalities`` declaration."""
+    if not isinstance(values, (tuple, list)):
+        raise ValueError("input_modalities must be a list of modalities")
+    seen: set[str] = set()
+    for value in values:
+        if not isinstance(value, str) or not value:
+            raise ValueError("input_modalities entries must be non-empty strings")
+        if value not in _INPUT_MODALITIES:
+            raise ValueError(
+                f"unknown input modality {value!r}; allowed: text, image"
+            )
+        if value in seen:
+            raise ValueError(f"duplicate input modality {value!r}")
+        seen.add(value)
+
+
 def validate_config(config: LLMConfig) -> None:
     if not config.provider:
         raise ValueError("provider is required")
@@ -120,3 +144,4 @@ def validate_config(config: LLMConfig) -> None:
         raise ValueError("model is required")
     if config.defaults.get("require_base_url") and not config.resolved_base_url():
         raise ValueError(f"base_url is required when provider={config.provider!r}")
+    validate_input_modalities(config.input_modalities)

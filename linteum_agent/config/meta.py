@@ -41,6 +41,7 @@ SECTION_TITLES: dict[str, str] = {
     "agent.context": "上下文",
     "agent.instructions": "上下文指令",
     "agent.tools": "工具与审批",
+    "agent.images": "图像输入",
     "agent.background": "后台任务 (Async ReAct)",
     "agent.skills": "Skills",
     "agent.subagents": "子代理",
@@ -69,6 +70,7 @@ SECTION_ORDER: tuple[str, ...] = (
     "agent.context",
     "agent.instructions",
     "agent.tools",
+    "agent.images",
     "agent.background",
     "agent.skills",
     "agent.subagents",
@@ -98,6 +100,7 @@ SECTION_TITLES_I18N: dict[str, dict[str, str]] = {
     "agent.context": {"en": "Context"},
     "agent.instructions": {"en": "Workspace Instructions"},
     "agent.tools": {"en": "Tools & Approval"},
+    "agent.images": {"en": "Image Input"},
     "agent.background": {"en": "Background Tasks"},
     "agent.skills": {"en": "Skills"},
     "agent.subagents": {"en": "Subagents"},
@@ -221,6 +224,12 @@ LLM_FIELD_META: dict[str, dict[str, Any]] = {
         "type": "bool",
         "nullable": True,
         "advanced": True,
+    },
+    "input_modalities": {
+        "title": "输入模态",
+        "type": "list",
+        "item_type": "str",
+        "description": "空=未声明；[text]=显式纯文本；[text, image]=显式支持图像。",
     },
 }
 
@@ -381,6 +390,42 @@ FIELD_META: dict[str, dict[str, Any]] = {
         "title": "Bash 超时（秒）",
         "type": "float",
         "minimum": 0.1,
+    },
+    # -- agent.images ---------------------------------------------------
+    "agent.images.enabled": {
+        "title": "启用图像读取",
+        "type": "bool",
+        "description": "注册 read_image 工具；仍需附件存储可用且当前路由声明 image。",
+    },
+    "agent.images.max_bytes": {
+        "title": "单图字节上限",
+        "type": "int",
+        "minimum": 1,
+    },
+    "agent.images.max_pixels": {
+        "title": "单图总像素上限",
+        "type": "int",
+        "minimum": 1,
+    },
+    "agent.images.max_side": {
+        "title": "单图单边像素上限",
+        "type": "int",
+        "minimum": 1,
+    },
+    "agent.images.max_images_per_tool_result": {
+        "title": "单次工具结果图片数上限",
+        "type": "int",
+        "minimum": 1,
+    },
+    "agent.images.max_images_per_user_message": {
+        "title": "单条用户消息图片数上限",
+        "type": "int",
+        "minimum": 1,
+    },
+    "agent.images.max_user_message_image_bytes": {
+        "title": "单条用户消息图片总字节上限",
+        "type": "int",
+        "minimum": 1,
     },
     # -- agent.background (async ReAct) ---------------------------------
     "agent.background.enabled": {

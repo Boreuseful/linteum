@@ -95,6 +95,8 @@ def _parser() -> argparse.ArgumentParser:
     chat = sub.add_parser("chat", help="embedded one-shot / REPL chat")
     chat.add_argument("-m", "--message", default=None,
                       help="send one message and exit (one-shot mode)")
+    chat.add_argument("--image", action="append", default=None,
+                      help="attach a local image file (repeatable)")
     chat.add_argument("-w", "--workspace", default=DEFAULT_WORKSPACE,
                       help="session workspace (default: current directory)")
     chat.add_argument("-s", "--session-id", default=None,
@@ -442,7 +444,17 @@ class _Renderer:
     def render(self, frame: Frame) -> None:
         name = frame.frame
         payload = frame.payload or {}
-        if name == "assistant.started":
+        if name == "user.message":
+            text = payload.get("text") or ""
+            if text:
+                self.print(f"> {text}")
+            content = payload.get("content")
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "image":
+                        label = part.get("name") or "image"
+                        self.print(f"[image: {label} ({part.get('ref', '')})]")
+        elif name == "assistant.started":
             self._streamed = False
         elif name == "assistant.delta":
             self._streamed = True
@@ -623,6 +635,65 @@ async def _print_frames(
 # embedded chat
 # ---------------------------------------------------------------------------
 
+async def _admit_cli_images(
+    client: AgentClient,
+    session_id: str,
+    paths,
+    image_settings,
+) -> tuple[list[dict], Optional[str]]:
+    """Read local files, admit them through the gateway, return image blocks."""
+    if not paths:
+        return [], None
+    if not _feature_enabled(client, "attachments.user"):
+        return [], "gateway does not support user image uploads"
+    blocks: list[dict] = []
+    max_bytes = int(getattr(image_settings, "max_bytes", 4 * 1024 * 1024))
+    for raw_path in paths:
+        path = Path(raw_path).expanduser()
+        try:
+            info = path.stat()
+        except OSError:
+            return [], f"image file not found: {raw_path}"
+        if not path.is_file():
+            return [], f"not a regular file: {raw_path}"
+        if info.st_size <= 0:
+            return [], f"image file is empty: {raw_path}"
+        if info.st_size > max_bytes:
+            return [], f"image is {info.st_size} bytes; limit is {max_bytes}"
+        try:
+            data = path.read_bytes()
+        except OSError as exc:
+            return [], f"failed to read image {raw_path}: {exc}"
+        try:
+            block = await client.admit_image(session_id, data, name=path.name)
+        except ClientError as exc:
+            return [], f"{exc.code}: {exc}"
+        blocks.append(block)
+    return blocks, None
+
+
+async def _send_cli_images(
+    client: AgentClient,
+    renderer: _Renderer,
+    session_id: str,
+    paths,
+    text: str,
+    image_settings,
+) -> bool:
+    blocks, error = await _admit_cli_images(
+        client, session_id, paths, image_settings,
+    )
+    if error is not None:
+        renderer.print(f"[error] {error}")
+        return False
+    content: list = []
+    if text:
+        content.append({"type": "text", "text": text})
+    content.extend(blocks)
+    await client.send_message(session_id, text, content=content)
+    return True
+
+
 async def _chat(args) -> int:
     service = _build_service(args.config)
     effective = service.effective(strict=False)
@@ -654,7 +725,7 @@ async def _chat(args) -> int:
         await client.subscribe(session_id, after_seq=0)
 
         done = asyncio.Event()
-        one_shot = bool(args.message)
+        one_shot = bool(args.message) or bool(args.image)
         message_id = f"m-{uuid.uuid4().hex[:16]}" if one_shot else None
         printer = asyncio.create_task(
             _print_frames(
@@ -664,9 +735,27 @@ async def _chat(args) -> int:
             )
         )
         if one_shot:
-            await client.send_message(
-                session_id, args.message, client_message_id=message_id,
-            )
+            text = args.message or ""
+            if args.image:
+                blocks, error = await _admit_cli_images(
+                    client, session_id, args.image,
+                    effective.config.agent.images,
+                )
+                if error is not None:
+                    _warn(error)
+                    return 1
+                content: list = []
+                if text:
+                    content.append({"type": "text", "text": text})
+                content.extend(blocks)
+                await client.send_message(
+                    session_id, text, content=content,
+                    client_message_id=message_id,
+                )
+            else:
+                await client.send_message(
+                    session_id, text, client_message_id=message_id,
+                )
             timeout = args.timeout
             try:
                 if timeout:
@@ -677,7 +766,10 @@ async def _chat(args) -> int:
                 _warn(f"no completion within {timeout}s")
                 return 3
             return 1 if renderer.failed else 0
-        await _repl(client, renderer, session_id)
+        await _repl(
+            client, renderer, session_id,
+            image_settings=effective.config.agent.images,
+        )
         return 0
     except ClientError as exc:
         _warn(f"{exc.code}: {exc}")
@@ -700,6 +792,7 @@ commands:
   /deny <call_id> [reason]      deny a pending tool call
   /interrupt [reason]           interrupt the current round
   /resume                       resume a paused session
+  /image <path> [text]          upload a local image and send it
   /history [limit]              read recent history
   /compact                      compact the context now
   /compactions [limit]          list recent compaction records
@@ -905,7 +998,13 @@ async def _undo_compaction(
         )
 
 
-async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> None:
+async def _repl(
+    client: AgentClient,
+    renderer: _Renderer,
+    session_id: str,
+    *,
+    image_settings=None,
+) -> None:
     renderer.print(f"session {session_id} — /help for commands")
     while True:
         try:
@@ -946,6 +1045,23 @@ async def _repl(client: AgentClient, renderer: _Renderer, session_id: str) -> No
                 await client.interrupt(session_id, reason=reason)
             elif line == "/resume":
                 await client.resume_agent(session_id)
+            elif line == "/image" or line.startswith("/image "):
+                if image_settings is None:
+                    renderer.print("[error] image upload is unavailable")
+                    continue
+                try:
+                    parts = shlex.split(line)
+                except ValueError as exc:
+                    renderer.print(f"[error] invalid /image arguments: {exc}")
+                    continue
+                if len(parts) < 2:
+                    renderer.print("usage: /image <path> [text]")
+                    continue
+                text = " ".join(parts[2:]) if len(parts) > 2 else ""
+                await _send_cli_images(
+                    client, renderer, session_id, [parts[1]], text,
+                    image_settings,
+                )
             elif line.startswith("/history"):
                 parts = line.split(maxsplit=1)
                 limit = int(parts[1]) if len(parts) > 1 else 30

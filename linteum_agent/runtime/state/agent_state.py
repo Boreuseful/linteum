@@ -424,6 +424,38 @@ class AgentState:
         while len(self.compaction_terminals) > COMPACTION_TERMINAL_RETAIN:
             self.compaction_terminals.pop(next(iter(self.compaction_terminals)))
 
+    @staticmethod
+    def _image_content_problems(message: dict, prefix: str) -> list:
+        """Validate Phase-1 image blocks inside one message's content list."""
+        content = message.get("content")
+        if not isinstance(content, list):
+            return []
+        from ..images.model import validate_image_block
+
+        problems: list = []
+        role = message.get("role")
+        for index, part in enumerate(content):
+            if not isinstance(part, dict) or part.get("type") != "image":
+                continue
+            if role not in ("user", "tool"):
+                problems.append(
+                    f"IMAGE: {prefix} content[{index}] image is only allowed "
+                    "in user or tool messages"
+                )
+                continue
+            if role == "user" and is_instruction_message(message):
+                problems.append(
+                    f"IMAGE: {prefix} content[{index}] instruction message "
+                    "may not carry images"
+                )
+                continue
+            problem = validate_image_block(
+                part, require_metadata=False, strict_ref=False,
+            )
+            if problem is not None:
+                problems.append(f"IMAGE: {prefix} content[{index}] {problem}")
+        return problems
+
     # -- invariant checks ---------------------------------------------------
     def invariant_violations(self) -> list:
         """Return the list of broken invariants (empty == healthy)."""
@@ -507,6 +539,10 @@ class AgentState:
                     problems.append(
                         f"INSTR: messages[{index}] {problem}"
                     )
+            if isinstance(msg, dict):
+                problems.extend(self._image_content_problems(
+                    msg, f"messages[{index}]",
+                ))
         for index, msg in enumerate(self.step_inbox):
             size = len(json.dumps(msg, ensure_ascii=False).encode("utf-8"))
             if size > INLINE_LIMIT:  # I15 / T5
@@ -519,6 +555,10 @@ class AgentState:
                     problems.append(
                         f"INSTR: step_inbox[{index}] {problem}"
                     )
+            if isinstance(msg, dict):
+                problems.extend(self._image_content_problems(
+                    msg, f"step_inbox[{index}]",
+                ))
         last_to = 0
         compaction_requests: set = set()
         for index, record in enumerate(self.compactions):

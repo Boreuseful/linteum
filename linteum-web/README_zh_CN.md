@@ -89,7 +89,7 @@ demo** 的只读桥：
 - `GET /demo-api/workspace/files?root=...`
 - `GET /demo-api/workspace/file?root=...&path=...`
 - `GET /demo-api/workspace/raw?root=...&path=...`（原始字节，支持 HTTP
-  byte-range/`206`，供浏览器原生 PDF 查看器使用；上限 32 MB，而文本上限为
+  byte-range/`206`，供浏览器原生 PDF 查看器和图像预览使用；上限 32 MB，而文本上限为
   256 KB）
 
 它只在 `apply: "serve"` 时启用，每个文本文件最多读取 256 KB，解析 `realpath`
@@ -114,7 +114,7 @@ UI 以鼠标操作为主；这些快捷键只是加速方式，不是唯一路�
 | `Esc` | 关闭当前对话框；在设置页返回聊天 |
 
 在斜杠菜单中，`Up`/`Down` 移动选择，`Enter`/`Tab` 执行命令，`Esc` 关闭菜单。
-在 SVG 预览中，`+`/`-`/`0` 缩放，拖动平移。
+在图像预览中，`+`/`-`/`0` 缩放，拖动平移。
 
 ## 斜杠命令
 

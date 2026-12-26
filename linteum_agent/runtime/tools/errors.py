@@ -37,6 +37,13 @@ E_SAFETY = ErrorCode.E_SAFETY.value
 #: A background request resolved to a different implementation than the one
 #: approved at ``start`` time (mode/plugin changed mid-flight, design §9.1).
 E_BACKGROUND_SPEC_CHANGED = ErrorCode.E_BACKGROUND_SPEC_CHANGED.value
+#: Image / structured tool-result codes (Phase 1).
+E_IMAGE_UNSUPPORTED = ErrorCode.E_IMAGE_UNSUPPORTED.value
+E_IMAGE_INVALID = ErrorCode.E_IMAGE_INVALID.value
+E_IMAGE_TOO_LARGE = ErrorCode.E_IMAGE_TOO_LARGE.value
+E_IMAGE_UNAVAILABLE = ErrorCode.E_IMAGE_UNAVAILABLE.value
+E_TOOL_RESULT_INVALID = ErrorCode.E_TOOL_RESULT_INVALID.value
+E_TOOL_RESULT_TOO_LARGE = ErrorCode.E_TOOL_RESULT_TOO_LARGE.value
 
 
 class ToolError(Exception):

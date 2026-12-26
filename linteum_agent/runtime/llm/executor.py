@@ -26,10 +26,13 @@ from ...bus.artifact import hydrate_event
 from ...bus.event import Event
 from ..errors import ErrorSource, error_info
 from ...bus.scheduler.cancel import Cancelled
+from ..images.errors import ImageError
+from ..images.model import image_part_to_dict
 from .accumulator import StreamAccumulator
 from .cache import LlmCache, request_cache_key
 from .canonical import CanonicalError, LlmRequest, ReasoningDelta, TextDelta
 from .errors import AdapterProtocolError, code_for, policy_for
+from .projection import ImageProjectionError, collect_image_parts, project_images
 
 #: Stable ``location`` strings embedded in ``error_info`` (LLM failures).
 LOCATION_ON_REQUEST = "linteum_agent.runtime.llm.executor.LLMExecutor.on_request"
@@ -41,6 +44,10 @@ logger = logging.getLogger(__name__)
 #: :class:`CancelToken` was tripped).  Unlike a provider error it must stop the
 #: request outright — no retry, no fallback (§16.3).
 _CANCELLED = object()
+
+#: Internal sentinel: a terminal local failure already published as
+#: ``llm.failed`` (e.g. a missing image attachment) — never retry or fall back.
+_TERMINAL = object()
 
 #: Watchdog budget the executor declares for its own ``llm.request`` handler.
 #: A model stream is **unbounded** (thinking + long answers), so the bus' generic
@@ -94,10 +101,13 @@ def exception_detail(exc: BaseException, limit: int = 400) -> str:
 
 class LLMExecutor:
     def __init__(self, bus, router, *, cache: Optional[LlmCache] = None, cancel=None,
-                 hooks=None,
+                 hooks=None, images=None,
                  request_timeout: Optional[float] = DEFAULT_REQUEST_HANDLER_TIMEOUT) -> None:
         self.bus = bus
         self.router = router
+        #: Optional image attachment resolver (Phase 1).  Text-only hosts may
+        #: leave it ``None``; image requests then fail explicitly.
+        self.images = images
         self.cache = cache if cache is not None else LlmCache()
         self.cancel = cancel
         #: Observe-only capability hooks (§6.5), e.g. the ``PluginHost``.  ``None``
@@ -132,6 +142,7 @@ class LLMExecutor:
             return
 
         last: Optional[tuple] = None
+        image_cache: dict = {}
         for provider, model, adapter, adapter_key in candidates:
             capability = adapter.capabilities(model)
             # ★ 别名（req.model，如 "default"）必须替换为链上解析出的真实模型，
@@ -139,7 +150,19 @@ class LLMExecutor:
             scoped = self._clamp(req, capability,
                                  default_max_tokens=getattr(adapter.config, "max_tokens", None)
                                  ).replace(model=model)
-            body, dropped = adapter.build_body(scoped)
+            try:
+                projected = project_images(scoped, capability)
+            except ImageProjectionError as exc:
+                last = (code_for(CanonicalError.UNSUPPORTED), str(exc), None)
+                if policy_for(CanonicalError.UNSUPPORTED).fallback:
+                    continue
+                await self._fail(
+                    ev, last[0], f"{provider}/{model}: {last[0]}: {last[1]}",
+                    provider=provider, model=model, detail=last[1],
+                    location=LOCATION_ON_REQUEST,
+                )
+                return
+            body, dropped = adapter.build_body(projected)
             if dropped:
                 await self.bus.publish(
                     ev.child("llm.params.dropped",
@@ -154,12 +177,16 @@ class LLMExecutor:
                 "context_digest": ev.payload.get("context_digest"),
                 "round": ev.payload.get("round"),
             }))
-            outcome = await self._run_candidate(ev, adapter, model, scoped, provider)
+            outcome = await self._run_candidate(
+                ev, adapter, model, projected, provider, image_cache,
+            )
             if outcome is None:
                 self.router.pin(ev.session_id, adapter_key, model)  # I25
                 return
             if outcome is _CANCELLED:
                 return  # cooperatively cancelled: llm.failed already emitted, stop
+            if outcome is _TERMINAL:
+                return  # local image failure already emitted; no retry/fallback
             error, code, detail, exc = outcome
             policy = policy_for(error)
             if policy.breaker_count and self.router.breaker is not None:
@@ -180,14 +207,19 @@ class LLMExecutor:
                          exc=exc, detail=detail, location=LOCATION_ON_REQUEST)
 
     # -- one candidate, with its retry budget ------------------------------
-    async def _run_candidate(self, ev, adapter, model, req, provider):
+    async def _run_candidate(self, ev, adapter, model, req, provider,
+                             image_cache=None):
         attempt = 0
         while True:
-            outcome = await self._stream_once(ev, adapter, model, req, provider)
+            outcome = await self._stream_once(
+                ev, adapter, model, req, provider, image_cache,
+            )
             if outcome is None:
                 return None
             if outcome is _CANCELLED:
                 return _CANCELLED  # cooperative cancel: no retry, no fallback
+            if outcome is _TERMINAL:
+                return _TERMINAL  # local terminal failure: no retry/fallback
             error, code, detail, exc = outcome
             policy = policy_for(error)
             if attempt < policy.max_retries:
@@ -197,7 +229,8 @@ class LLMExecutor:
                 continue
             return error, code, detail, exc
 
-    async def _stream_once(self, ev, adapter, model, req, provider):
+    async def _stream_once(self, ev, adapter, model, req, provider,
+                           image_cache=None):
         capability = adapter.capabilities(model)
         key = request_cache_key(
             req,
@@ -215,8 +248,13 @@ class LLMExecutor:
                 # replay path: consume the cache, never call the provider again (§44.1)
                 await self._publish_completed(ev, adapter, model, acc, cached)
                 return None
+            hydrated = await self._hydrate_images(
+                ev, adapter, model, req, provider, image_cache,
+            )
+            if hydrated is _TERMINAL:
+                return _TERMINAL
             token = self._token(ev.session_id)
-            async for chunk in adapter.astream(req):
+            async for chunk in adapter.astream(hydrated):
                 if token is not None and hasattr(token, "raise_if_cancelled"):
                     token.raise_if_cancelled()  # cooperative cancel (§16.3)
                 acc.feed(chunk)
@@ -250,6 +288,50 @@ class LLMExecutor:
             self.cache.put(key, response)
         await self._publish_completed(ev, adapter, model, acc, response)
         return None
+
+    async def _hydrate_images(self, ev, adapter, model, req, provider,
+                              image_cache=None):
+        """Resolve attachment bytes for a cache miss (never on a cache hit)."""
+        parts = collect_image_parts(req)
+        if not parts:
+            return req
+        cache = image_cache if image_cache is not None else {}
+        for part in parts:
+            if part.ref in cache:
+                continue
+            if self.images is None or not bool(
+                getattr(self.images, "available", True)
+            ):
+                await self._fail(
+                    ev, "E_IMAGE_UNAVAILABLE",
+                    f"{provider}/{model}: image attachment store is unavailable",
+                    provider=provider, model=model,
+                    detail="image attachment store is unavailable",
+                    location=LOCATION_STREAM,
+                )
+                return _TERMINAL
+            try:
+                data, _ = await self.images.resolve(image_part_to_dict(part))
+            except asyncio.CancelledError:
+                raise
+            except ImageError as exc:
+                await self._fail(
+                    ev, exc.code, f"{provider}/{model}: {exc}",
+                    exc=exc, provider=provider, model=model, detail=str(exc),
+                    location=LOCATION_STREAM,
+                )
+                return _TERMINAL
+            except Exception as exc:  # noqa: BLE001 - local failure is data
+                await self._fail(
+                    ev, "E_IMAGE_UNAVAILABLE",
+                    f"{provider}/{model}: failed to resolve image attachment",
+                    exc=exc, provider=provider, model=model, detail=str(exc),
+                    location=LOCATION_STREAM,
+                )
+                return _TERMINAL
+            cache[part.ref] = bytes(data)
+        image_data = {part.ref: cache[part.ref] for part in parts if part.ref in cache}
+        return req.replace(image_data=image_data)
 
     # -- event shaping ------------------------------------------------------
     def _to_events(self, ev: Event, chunk) -> list:

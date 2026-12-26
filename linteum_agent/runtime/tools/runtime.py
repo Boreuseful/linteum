@@ -35,10 +35,12 @@ from collections.abc import Collection, Iterable
 from typing import Any, Callable, Optional
 
 from ...bus.artifact import NullArtifactStore
+from ...bus.event import INLINE_LIMIT
 from ...bus.errors import ErrorCode
 from ..errors import ErrorSource, error_info
 from ...bus.scheduler.cancel import Cancelled, CancelToken
 from ...bus.scheduler.pool import WorkerPool
+from .results import ToolContent
 from .errors import (
     E_BACKGROUND_SPEC_CHANGED,
     E_CANCELLED,
@@ -56,6 +58,8 @@ from .results import tool_result_key
 
 #: Tool output larger than this is externalised to an artifact (§22, default 8 KB).
 DEFAULT_INLINE_LIMIT = 8 * 1024
+#: Default cap on image blocks in one structured tool result.
+DEFAULT_MAX_IMAGES_PER_TOOL_RESULT = 8
 #: Dedicated pool size used only when the bus exposes no pool of its own.
 DEFAULT_POOL_SIZE = 16
 
@@ -95,6 +99,7 @@ class ToolRuntime:
         auto_approve: Collection[str] = (),
         max_background_timeout: float = 86400.0,
         after_tool_success: Optional[Callable[..., Any]] = None,
+        max_images_per_tool_result: int = DEFAULT_MAX_IMAGES_PER_TOOL_RESULT,
     ) -> None:
         if approval_policy not in ("ask", "allow", "deny"):
             raise ValueError(
@@ -130,6 +135,7 @@ class ToolRuntime:
         #: Optional host hook invoked after a successful real execution and
         #: before the success terminal is published (context injection).
         self.after_tool_success = after_tool_success
+        self.max_images_per_tool_result = int(max_images_per_tool_result)
         # Sharing the bus pool keeps ``bus.wait_until_idle()`` covering tool
         # work.  Tool jobs are submitted on the pool's execution lane so a
         # blocked tool cannot consume the session's dispatch slots (AR-16).
@@ -448,8 +454,13 @@ class ToolRuntime:
             async with reg.semaphore(spec.name, background=initial_background):
                 async with asyncio.timeout(timeout):          # hard timeout
                     out = await self.sandbox.run(spec, args, token, progress, call_id=call_id)
-            result = {"ok": True, "output": self._normalise(out)}
-            if self.after_tool_success is not None:
+            if isinstance(out, ToolContent):
+                result = await self._tool_content_result(out)
+            else:
+                result = {"ok": True, "output": self._normalise(out)}
+            if self.after_tool_success is not None and spec.name != "read_image":
+                # The hook only refreshes workspace-instruction files; a
+                # read_image call is not a workspace text touch.
                 await self._notify_tool_success(ev, call_id, spec, args)
         except asyncio.CancelledError:                        # I19 — never swallow
             try:
@@ -472,6 +483,89 @@ class ToolRuntime:
             result = self._error(E_TOOL_ERROR, f"{type(exc).__name__}: {exc}", exc=exc,
                                  location=LOCATION_EXECUTE, retryable=True)
         await self._finish(ev, call_id, result)
+
+    async def _tool_content_result(self, content: ToolContent) -> dict:
+        """Validate a structured tool result and construct its event fragment."""
+        # Lazy imports keep ``runtime.tools`` importable while ``runtime.images``
+        # itself imports the tool error classes.
+        from ..images.errors import (
+            ImageTooLargeError,
+            ToolResultInvalidError,
+            ToolResultTooLargeError,
+        )
+        from ..images.model import (
+            ImageAttachmentRef,
+            validate_image_block,
+            validate_text_part,
+        )
+        parts = content.parts
+        if not isinstance(parts, (list, tuple)) or not parts:
+            raise ToolResultInvalidError("ToolContent.parts must be a non-empty list")
+        contents: list = []
+        image_count = 0
+        for part in parts:
+            if not isinstance(part, dict):
+                raise ToolResultInvalidError("tool content part must be an object")
+            kind = part.get("type")
+            if kind == "text":
+                problem = validate_text_part(part)
+            elif kind == "image":
+                problem = validate_image_block(
+                    part, require_metadata=True, strict_ref=True,
+                )
+            else:
+                problem = "content part type must be 'text' or 'image'"
+            if problem is not None:
+                raise ToolResultInvalidError(problem)
+            if kind == "image":
+                image_count += 1
+                if image_count > self.max_images_per_tool_result:
+                    raise ImageTooLargeError(
+                        "tool result exceeds max_images_per_tool_result "
+                        f"({self.max_images_per_tool_result})"
+                    )
+                try:
+                    ref = ImageAttachmentRef.parse(part["ref"], strict=True)
+                except ValueError as exc:
+                    raise ToolResultInvalidError(str(exc)) from exc
+                try:
+                    exists = await self.artifacts.exists(ref.hash)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - unreadable store = invalid ref
+                    exists = False
+                if not exists:
+                    raise ToolResultInvalidError(
+                        f"image reference does not exist: {part['ref']}"
+                    )
+            contents.append(copy.deepcopy(part))
+        try:
+            serialized = json.dumps(contents, ensure_ascii=False)
+            encoded = serialized.encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise ToolResultInvalidError(
+                f"tool content is not JSON-serialisable: {exc}"
+            ) from exc
+        if len(encoded) > INLINE_LIMIT:
+            raise ToolResultTooLargeError(
+                f"structured tool content is {len(encoded)} bytes; "
+                f"limit is {INLINE_LIMIT}"
+            )
+        # Round-trip through JSON so tuples / non-plain values become pure JSON.
+        normalised = json.loads(serialized)
+        texts = [
+            part["text"] for part in normalised
+            if part.get("type") == "text" and part.get("text")
+        ]
+        if texts:
+            output = "".join(texts)
+        else:
+            refs = [
+                part.get("ref", "") for part in normalised
+                if part.get("type") == "image"
+            ]
+            output = " ".join(f"[image: {ref}]" for ref in refs)
+        return {"ok": True, "output": output, "content": normalised}
 
     async def _notify_tool_success(self, ev, call_id, spec, args) -> None:
         """Run the optional host success hook without breaking tool pairing."""

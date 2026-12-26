@@ -18,7 +18,15 @@ from __future__ import annotations
 import json
 from typing import AsyncIterator, Optional
 
-from .base import BaseAdapter, field, function_of, to_anthropic_message
+from .base import (
+    BaseAdapter,
+    _image_parts,
+    ensure_images_hydrated,
+    field,
+    function_of,
+    make_anthropic_image_message,
+    to_anthropic_message,
+)
 from ..errors import LLMError
 from ..canonical import (
     Capabilities,
@@ -57,6 +65,8 @@ def _anthropic_default_caps() -> Capabilities:
         # extended thinking + tools requires keeping the reasoning history
         reasoning_history_policy="keep",
         params_supported=frozenset({"temperature", "top_p", "stop"}),
+        # Anthropic tool_result content natively accepts image blocks.
+        tool_result_images=True,
     )
 
 
@@ -113,17 +123,41 @@ class AnthropicAdapter(BaseAdapter):
 
     # -- request ------------------------------------------------------------
     def build_body(self, req: LlmRequest) -> tuple:
-        system_parts = [m.text for m in req.messages if m.role == "system"]
-        messages = [
-            converted
-            for m in req.messages
-            for converted in [to_anthropic_message(m)]
-            if converted is not None
-        ]
+        cap = self.capabilities(req.model)
+        system_parts: list = []
+        messages: list = []
+        pending_images: list = []
+        for message in req.messages:
+            if message.role == "system":
+                to_anthropic_message(message)  # validates no image in system
+                system_parts.append(message.text)
+                continue
+            if message.role == "tool" and not cap.tool_result_images:
+                pending_images.extend(_image_parts(message))
+                converted = to_anthropic_message(
+                    message, image_data=req.image_data,
+                    tool_result_images=False,
+                )
+            else:
+                if pending_images:
+                    messages.append(make_anthropic_image_message(
+                        pending_images, req.image_data,
+                    ))
+                    pending_images = []
+                converted = to_anthropic_message(
+                    message, image_data=req.image_data,
+                    tool_result_images=cap.tool_result_images,
+                )
+            if converted is not None:
+                messages.append(converted)
+        if pending_images:
+            messages.append(make_anthropic_image_message(
+                pending_images, req.image_data,
+            ))
         body: dict = {
             "model": self._model_id(req.model),
             "messages": messages,
-            "max_tokens": self._max_tokens(req) or self.capabilities(req.model).max_output,  # ★ required
+            "max_tokens": self._max_tokens(req) or cap.max_output,  # ★ required
             # No ``stream`` key: this adapter calls ``client.messages.stream()``,
             # which is streaming by definition and rejects a ``stream`` kwarg
             # (only ``messages.create`` accepts it).
@@ -146,6 +180,7 @@ class AnthropicAdapter(BaseAdapter):
 
     # -- streaming ----------------------------------------------------------
     async def astream(self, req: LlmRequest) -> AsyncIterator[LlmChunk]:
+        ensure_images_hydrated(req)
         body, _ = self.build_body(req)
         async with self.client.messages.stream(**body) as stream:
             async for text in stream.text_stream:

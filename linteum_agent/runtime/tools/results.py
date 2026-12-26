@@ -24,6 +24,7 @@ import asyncio
 import json
 import sqlite3
 import threading
+from dataclasses import dataclass
 from typing import Optional, Protocol, runtime_checkable
 
 
@@ -34,6 +35,19 @@ def tool_result_key(session_id: str, request_event_id: str) -> str:
         ensure_ascii=False,
         separators=(",", ":"),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ToolContent:
+    """Structured in-process tool result: ordered text/image content blocks.
+
+    Tool functions return this instead of a string when they need the model to
+    see content blocks (Phase 1: ``read_image``).  The runtime validates the
+    shape, checks referenced attachments exist, and publishes a plain JSON
+    ``content`` list plus a text ``output`` fallback.
+    """
+
+    parts: tuple = ()
 
 
 @runtime_checkable

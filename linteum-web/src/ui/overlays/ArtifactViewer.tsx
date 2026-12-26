@@ -1,4 +1,5 @@
 import { useEffect, useMemo } from "react";
+import { useObjectUrl } from "../../hooks/useObjectUrl";
 import { useStrings } from "../../hooks/useStrings";
 import { store, useAppState } from "../../hooks/useStore";
 import { controller } from "../../transport/controller";
@@ -34,21 +35,15 @@ export function ArtifactViewer({
     [binary, bytes],
   );
 
-  const blobUrl = useMemo(() => {
+  const blob = useMemo(() => {
     if (!binary || bytes.length === 0) return null;
     // Copy into a fresh Uint8Array<ArrayBuffer>: a decoded view is typed as
     // Uint8Array<ArrayBufferLike>, which is not assignable to BlobPart.
     const copy = new Uint8Array(bytes.length);
     copy.set(bytes);
-    return URL.createObjectURL(new Blob([copy.buffer as ArrayBuffer]));
+    return new Blob([copy.buffer as ArrayBuffer]);
   }, [binary, bytes]);
-
-  useEffect(
-    () => () => {
-      if (blobUrl) URL.revokeObjectURL(blobUrl);
-    },
-    [blobUrl],
-  );
+  const blobUrl = useObjectUrl(blob);
 
   return (
     <Dialog title={title || strings.overlays.artifactTitle} onClose={onClose} wide>

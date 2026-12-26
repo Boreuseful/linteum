@@ -120,6 +120,23 @@ export interface SnapshotData {
   backgroundTaskIds: string[];
 }
 
+export interface UserImageBlock {
+  type: "image";
+  ref: string;
+  mime: string;
+  bytes: number;
+  width: number;
+  height: number;
+  name?: string;
+}
+
+export interface UserTextBlock {
+  type: "text";
+  text: string;
+}
+
+export type UserContentBlock = UserImageBlock | UserTextBlock;
+
 export interface ArtifactChunkInfo {
   ref: string;
   offset: number;
@@ -135,6 +152,7 @@ export type ViewFrame =
   | (FrameMeta & {
       kind: "user.message";
       text: string;
+      content?: UserContentBlock[];
       clientMessageId?: string;
       eventId?: string;
       traceId?: string;
@@ -524,21 +542,48 @@ export function base64Bytes(data: string): number {
   return Math.max(0, Math.floor((data.length * 3) / 4) - padding);
 }
 
+export function parseUserContent(value: unknown): UserContentBlock[] | undefined {
+  if (!Array.isArray(value) || value.length === 0) return undefined;
+  const blocks: UserContentBlock[] = [];
+  for (const raw of value) {
+    const part = asRecord(raw);
+    if (!part) continue;
+    const type = asString(part.type);
+    if (type === "text") {
+      const text = asString(part.text);
+      if (typeof text === "string") blocks.push({ type: "text", text });
+    } else if (type === "image") {
+      const ref = asString(part.ref);
+      const mime = asString(part.mime);
+      if (!ref || !mime) continue;
+      const bytes = asNumber(part.bytes) ?? 0;
+      const width = asNumber(part.width) ?? 0;
+      const height = asNumber(part.height) ?? 0;
+      const name = asString(part.name) ?? undefined;
+      blocks.push({ type: "image", ref, mime, bytes, width, height, ...(name ? { name } : {}) });
+    }
+  }
+  return blocks.length > 0 ? blocks : undefined;
+}
+
 /** Parse one wire frame. Returns `null` for unknown frames. */
 export function parseFrame(frame: FrameEnvelope): ViewFrame | null {
   const payload = frame.payload;
   const m = meta(frame, frame.frame);
 
   switch (frame.frame) {
-    case "user.message":
+    case "user.message": {
+      const content = parseUserContent(payload.content);
       return {
         ...m,
         kind: "user.message",
         text: asString(payload.text) ?? "",
+        ...(content ? { content } : {}),
         clientMessageId: asString(payload.client_message_id),
         eventId: asString(payload.event_id),
         traceId: asString(payload.trace_id),
       };
+    }
 
     case "assistant.started":
       return {
